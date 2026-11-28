@@ -1,5 +1,3 @@
-import 'package:flutter/foundation.dart';
-
 /// Configuration for the Watch Party signaling & sync server.
 class WatchPartyConfig {
   WatchPartyConfig._();
@@ -14,10 +12,7 @@ class WatchPartyConfig {
   /// - iOS simulator / Desktop / Web reaches host machine via `http://localhost:4000`
   static String get defaultServerUrl {
     if (_envServerUrl.isNotEmpty) return _envServerUrl;
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      return 'http://10.0.2.2:4000';
-    }
-    return 'http://localhost:4000';
+    return 'https://watchpartyserver.onrender.com';
   }
 
   static String get serverUrl => _customServerUrl ?? defaultServerUrl;
