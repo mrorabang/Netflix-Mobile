@@ -319,11 +319,32 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       return;
     }
 
+    List<dynamic>? iceServers;
+    try {
+      final iceDio = Dio(
+        BaseOptions(
+          connectTimeout: 4000,
+          receiveTimeout: 4000,
+        ),
+      );
+      final iceResp =
+          await iceDio.get('${WatchPartyConfig.serverUrl}/api/ice-servers');
+      if (iceResp.statusCode == 200 && iceResp.data is Map) {
+        final raw = iceResp.data['iceServers'];
+        if (raw is List && raw.isNotEmpty) {
+          iceServers = raw;
+        }
+      }
+    } catch (_) {
+      // Fallback về STUN mặc định trong buildWatchPartyHlsHtml
+    }
+
     final html = buildWatchPartyHlsHtml(
       streamUrl: playableUrl,
       startTimeSec: startSec,
       autoPlay: room.isPlaying,
       rttMs: _service.rttMs,
+      iceServers: iceServers,
     );
     await wv.loadHtmlString(html, baseUrl: 'https://player.phimapi.com');
   }

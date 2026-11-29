@@ -9,10 +9,18 @@ String buildWatchPartyHlsHtml({
   required double startTimeSec,
   required bool autoPlay,
   required int rttMs,
+  List<dynamic>? iceServers,
 }) {
   final encodedUrl = jsonEncode(streamUrl);
   final safeStart = startTimeSec < 0 ? 0.0 : startTimeSec;
   final safeRtt = rttMs < 0 ? 0 : rttMs;
+  final effectiveIceServers = (iceServers != null && iceServers.isNotEmpty)
+      ? iceServers
+      : [
+          {'urls': 'stun:stun.l.google.com:19302'},
+          {'urls': 'stun:stun1.l.google.com:19302'},
+        ];
+  final encodedIceServers = jsonEncode(effectiveIceServers);
 
   return '''
 <!DOCTYPE html>
@@ -228,10 +236,7 @@ String buildWatchPartyHlsHtml({
       var duckTimer = null;
       var isDucked = false;
       var RTC_CFG = {
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' }
-        ]
+        iceServers: $encodedIceServers
       };
 
       function applyDucking(active) {
