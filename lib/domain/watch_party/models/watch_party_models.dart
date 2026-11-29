@@ -178,8 +178,8 @@ class WatchPartyMessage {
   factory WatchPartyMessage.fromJson(Map<String, dynamic> json) {
     return WatchPartyMessage(
       id: (json['id'] ?? '${DateTime.now().microsecondsSinceEpoch}').toString(),
-      userId: (json['userId'] ?? 'system').toString(),
-      username: (json['username'] ?? 'Hệ thống').toString(),
+      userId: (json['userId'] ?? json['senderId'] ?? 'system').toString(),
+      username: (json['username'] ?? json['senderName'] ?? 'Hệ thống').toString(),
       content: (json['content'] ?? '').toString(),
       type: (json['type'] ?? 'TEXT').toString().toUpperCase(),
       timestamp: _asInt(json['timestamp'], fallback: DateTime.now().millisecondsSinceEpoch),

@@ -104,7 +104,7 @@ class _ScreenWatchState extends State<ScreenWatch> {
 
   void _scheduleHideControls() {
     _hideTimer?.cancel();
-    _hideTimer = Timer(const Duration(seconds: 4), () {
+    _hideTimer = Timer(const Duration(seconds: 5), () {
       if (mounted && !_isLoading) {
         setState(() => _showControls = false);
       }

@@ -229,7 +229,7 @@ class _TvRailItemState extends State<_TvRailItem> {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
         height: 46,
-        padding: const EdgeInsets.symmetric(horizontal: 14),
+        padding: EdgeInsets.symmetric(horizontal: widget.expanded ? 14 : 0),
         decoration: BoxDecoration(
           color: _isFocused
               ? Colors.white
@@ -246,39 +246,44 @@ class _TvRailItemState extends State<_TvRailItem> {
             width: 1.4,
           ),
         ),
-        child: Row(
-          children: [
-            Icon(
-              widget.icon,
-              size: 22,
-              color: _isFocused
-                  ? Colors.black
-                  : (widget.isSelected
-                      ? Colors.white
-                      : const Color(0xFF9A9AAA)),
-            ),
-            if (widget.expanded) ...[
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  widget.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: _isFocused || widget.isSelected
-                        ? FontWeight.w800
-                        : FontWeight.w600,
-                    color: _isFocused
-                        ? Colors.black
-                        : (widget.isSelected
-                            ? Colors.white
-                            : const Color(0xFFC4C4D4)),
+        child: ClipRect(
+          child: Row(
+            mainAxisAlignment: widget.expanded
+                ? MainAxisAlignment.start
+                : MainAxisAlignment.center,
+            children: [
+              Icon(
+                widget.icon,
+                size: 22,
+                color: _isFocused
+                    ? Colors.black
+                    : (widget.isSelected
+                        ? Colors.white
+                        : const Color(0xFF9A9AAA)),
+              ),
+              if (widget.expanded) ...[
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: _isFocused || widget.isSelected
+                          ? FontWeight.w800
+                          : FontWeight.w600,
+                      color: _isFocused
+                          ? Colors.black
+                          : (widget.isSelected
+                              ? Colors.white
+                              : const Color(0xFFC4C4D4)),
+                    ),
                   ),
                 ),
-              ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

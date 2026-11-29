@@ -121,8 +121,8 @@ class _BackgroundCardState extends State<BackgroundCard> {
     // Chế độ Android TV / Màn hình ngang lớn: Full-bleed 4K UHD Banner chuẩn Smart TV
     if (isLandscape) {
       final bannerHeight = isTv
-          ? (size.height * 0.76).clamp(340.0, 680.0)
-          : (size.height * 0.72).clamp(280.0, 400.0);
+          ? (size.height * 0.54).clamp(250.0, 380.0)
+          : (size.height * 0.58).clamp(240.0, 360.0);
       return SizedBox(
         width: double.infinity,
         height: bannerHeight,

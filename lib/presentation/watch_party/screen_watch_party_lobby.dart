@@ -3,14 +3,10 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:netflix_clone/application/home/home_bloc.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
-import 'package:netflix_clone/core/constants.dart';
 import 'package:netflix_clone/core/watch_party/watch_party_config.dart';
 import 'package:netflix_clone/domain/core/di/injectable.dart';
 import 'package:netflix_clone/domain/description/description_service.dart';
-import 'package:netflix_clone/domain/new_and_hot/model/discover.dart';
 import 'package:netflix_clone/domain/watch_party/models/watch_party_models.dart';
 import 'package:netflix_clone/infrastructure/watch_party/watch_party_service.dart';
 import 'package:netflix_clone/presentation/watch_party/screen_watch_party_room.dart';
@@ -364,24 +360,9 @@ class _ScreenWatchPartyLobbyState extends State<ScreenWatchPartyLobby> {
   }
 
   Future<void> _showCreateRoomSheet() async {
-    final homeState = context.read<HomeBloc>().state;
-    final availableMovies = <HotAndNewData>[
-      ...homeState.trendingMovieList,
-      ...homeState.pastYearMovieList,
-    ].where((m) => (m.id ?? '').isNotEmpty).toList();
-
-    String selectedId = widget.initialMovieId ??
-        (availableMovies.isNotEmpty
-            ? (availableMovies.first.id ?? 'demo-movie')
-            : 'demo-movie');
-    String selectedTitle = widget.initialMovieTitle ??
-        (availableMovies.isNotEmpty
-            ? (availableMovies.first.title ?? 'Phim Nét Lích')
-            : 'Phim Nét Lích');
-    String selectedPoster = widget.initialPosterUrl ??
-        (availableMovies.isNotEmpty
-            ? resolveImageUrl(availableMovies.first.posterPath, null)
-            : mainImage);
+    String selectedId = widget.initialMovieId ?? '';
+    String selectedTitle = widget.initialMovieTitle ?? '';
+    String selectedPoster = widget.initialPosterUrl ?? '';
     String selectedStreamUrl = widget.initialStreamUrl ?? '';
 
     final roomNameController = TextEditingController(
@@ -396,40 +377,34 @@ class _ScreenWatchPartyLobbyState extends State<ScreenWatchPartyLobby> {
 
     bool isPrivate = false;
     bool isSubmitting = false;
-    bool showMovieSearch = widget.initialMovieId == null || widget.initialMovieId!.isEmpty;
+    bool showMovieSearch = selectedId.isEmpty;
     bool isSearchingMovies = false;
     bool isLoadingMovieDetail = false;
-    List<Map<String, dynamic>> searchResults = availableMovies
-        .take(10)
-        .map((m) => {
-              'slug': m.id ?? '',
-              'name': m.title ?? 'Phim',
-              'poster_url': resolveImageUrl(m.posterPath, null),
-              'year': '',
-            })
-        .toList();
+    List<Map<String, dynamic>> searchResults = [];
     Timer? searchDebounce;
 
     Future<void> runMovieSearch(
       String query,
       void Function(void Function()) setModalState,
     ) async {
+      final q = query.trim();
+      if (q.isEmpty) {
+        setModalState(() {
+          searchResults = [];
+          isSearchingMovies = false;
+        });
+        return;
+      }
       setModalState(() => isSearchingMovies = true);
       try {
-        final q = query.trim();
-        final url = q.isEmpty
-            ? 'https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=1'
-            : 'https://phimapi.com/v1/api/tim-kiem?keyword=${Uri.encodeComponent(q)}&limit=12';
+        final url =
+            'https://phimapi.com/v1/api/tim-kiem?keyword=${Uri.encodeComponent(q)}&limit=12';
         final resp = await dio.get(url);
         final data = resp.data;
-        final List items = q.isEmpty
-            ? (data['items'] as List? ?? [])
-            : ((data['data']?['items']) as List? ?? []);
-        final String cdn = (q.isEmpty
-                ? data['APP_DOMAIN_CDN_IMAGE']
-                : data['data']?['APP_DOMAIN_CDN_IMAGE'])
-            ?.toString() ??
-            'https://phimimg.com';
+        final List items = (data['data']?['items']) as List? ?? [];
+        final String cdn =
+            data['data']?['APP_DOMAIN_CDN_IMAGE']?.toString() ??
+                'https://phimimg.com';
 
         setModalState(() {
           searchResults = items.take(12).map<Map<String, dynamic>>((raw) {
@@ -502,95 +477,102 @@ class _ScreenWatchPartyLobbyState extends State<ScreenWatchPartyLobby> {
                           'Phim phát trong phòng',
                           style: TextStyle(color: kGray, fontSize: 12.5),
                         ),
-                        TextButton.icon(
-                          onPressed: () {
-                            setModalState(() {
-                              showMovieSearch = !showMovieSearch;
-                            });
-                            if (showMovieSearch && searchResults.length <= 1) {
-                              runMovieSearch('', setModalState);
-                            }
-                          },
-                          icon: Icon(
-                            showMovieSearch ? Icons.close : Icons.search,
-                            size: 16,
-                            color: kNetflixRed,
-                          ),
-                          label: Text(
-                            showMovieSearch ? 'Đóng tìm kiếm' : 'Tìm phim khác',
-                            style: const TextStyle(
+                        if (selectedId.isNotEmpty)
+                          TextButton.icon(
+                            onPressed: () {
+                              setModalState(() {
+                                showMovieSearch = !showMovieSearch;
+                              });
+                            },
+                            icon: Icon(
+                              showMovieSearch ? Icons.close : Icons.search,
+                              size: 16,
                               color: kNetflixRed,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
                             ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: kCardColor,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: Row(
-                        children: [
-                          if (selectedPoster.isNotEmpty)
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(6),
-                              child: Image.network(
-                                selectedPoster,
-                                width: 40,
-                                height: 54,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => Container(
-                                  width: 40,
-                                  height: 54,
-                                  color: Colors.white10,
-                                  child: const Icon(Icons.movie, color: kGray),
-                                ),
+                            label: Text(
+                              showMovieSearch ? 'Đóng tìm kiếm' : 'Đổi phim',
+                              style: const TextStyle(
+                                color: kNetflixRed,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  selectedTitle,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 13.5,
+                          ),
+                      ],
+                    ),
+                    if (selectedId.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: kCardColor,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Row(
+                          children: [
+                            if (selectedPoster.isNotEmpty)
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: Image.network(
+                                  selectedPoster,
+                                  width: 40,
+                                  height: 54,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) => Container(
+                                    width: 40,
+                                    height: 54,
+                                    color: Colors.white10,
+                                    child:
+                                        const Icon(Icons.movie, color: kGray),
                                   ),
                                 ),
-                                if (isLoadingMovieDetail)
-                                  const Padding(
-                                    padding: EdgeInsets.only(top: 4),
-                                    child: Text(
-                                      'Đang lấy link phát...',
-                                      style: TextStyle(
-                                        color: kGray,
-                                        fontSize: 11,
-                                      ),
+                              ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    selectedTitle,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 13.5,
                                     ),
                                   ),
-                              ],
+                                  if (isLoadingMovieDetail)
+                                    const Padding(
+                                      padding: EdgeInsets.only(top: 4),
+                                      child: Text(
+                                        'Đang lấy link phát...',
+                                        style: TextStyle(
+                                          color: kGray,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
                     if (showMovieSearch) ...[
-                      const SizedBox(height: 10),
+                      SizedBox(height: selectedId.isNotEmpty ? 10 : 6),
                       TextField(
                         controller: movieSearchController,
                         style: const TextStyle(color: Colors.white, fontSize: 13.5),
                         onChanged: (val) {
                           searchDebounce?.cancel();
+                          if (val.trim().isEmpty) {
+                            setModalState(() {
+                              searchResults = [];
+                              isSearchingMovies = false;
+                            });
+                            return;
+                          }
                           searchDebounce = Timer(
                             const Duration(milliseconds: 350),
                             () => runMovieSearch(val, setModalState),
@@ -628,94 +610,97 @@ class _ScreenWatchPartyLobbyState extends State<ScreenWatchPartyLobby> {
                           ),
                         ),
                       ),
-                      const SizedBox(height: 8),
-                      Container(
-                        constraints: const BoxConstraints(maxHeight: 190),
-                        decoration: BoxDecoration(
-                          color: kCardColor,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: Colors.white10),
-                        ),
-                        child: searchResults.isEmpty
-                            ? const Padding(
-                                padding: EdgeInsets.all(16),
-                                child: Center(
-                                  child: Text(
-                                    'Không tìm thấy phim phù hợp.',
-                                    style: TextStyle(color: kGray, fontSize: 12.5),
+                      if (movieSearchController.text.trim().isNotEmpty &&
+                          !isSearchingMovies) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          constraints: const BoxConstraints(maxHeight: 190),
+                          decoration: BoxDecoration(
+                            color: kCardColor,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.white10),
+                          ),
+                          child: searchResults.isEmpty
+                              ? const Padding(
+                                  padding: EdgeInsets.all(16),
+                                  child: Center(
+                                    child: Text(
+                                      'Không tìm thấy phim phù hợp.',
+                                      style: TextStyle(color: kGray, fontSize: 12.5),
+                                    ),
                                   ),
-                                ),
-                              )
-                            : ListView.separated(
-                                shrinkWrap: true,
-                                itemCount: searchResults.length,
-                                separatorBuilder: (_, __) => const Divider(
-                                  height: 1,
-                                  color: Colors.white10,
-                                ),
-                                itemBuilder: (_, i) {
-                                  final item = searchResults[i];
-                                  final slug = item['slug'] as String;
-                                  final name = item['name'] as String;
-                                  final poster = item['poster_url'] as String;
-                                  final year = item['year'] as String;
-                                  return ListTile(
-                                    dense: true,
-                                    leading: ClipRRect(
-                                      borderRadius: BorderRadius.circular(4),
-                                      child: poster.isNotEmpty
-                                          ? Image.network(
-                                              poster,
-                                              width: 34,
-                                              height: 46,
-                                              fit: BoxFit.cover,
-                                              errorBuilder: (_, __, ___) =>
-                                                  const Icon(Icons.movie,
-                                                      color: kGray),
-                                            )
-                                          : const Icon(Icons.movie, color: kGray),
-                                    ),
-                                    title: Text(
-                                      name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w600,
+                                )
+                              : ListView.separated(
+                                  shrinkWrap: true,
+                                  itemCount: searchResults.length,
+                                  separatorBuilder: (_, __) => const Divider(
+                                    height: 1,
+                                    color: Colors.white10,
+                                  ),
+                                  itemBuilder: (_, i) {
+                                    final item = searchResults[i];
+                                    final slug = item['slug'] as String;
+                                    final name = item['name'] as String;
+                                    final poster = item['poster_url'] as String;
+                                    final year = item['year'] as String;
+                                    return ListTile(
+                                      dense: true,
+                                      leading: ClipRRect(
+                                        borderRadius: BorderRadius.circular(4),
+                                        child: poster.isNotEmpty
+                                            ? Image.network(
+                                                poster,
+                                                width: 34,
+                                                height: 46,
+                                                fit: BoxFit.cover,
+                                                errorBuilder: (_, __, ___) =>
+                                                    const Icon(Icons.movie,
+                                                        color: kGray),
+                                              )
+                                            : const Icon(Icons.movie, color: kGray),
                                       ),
-                                    ),
-                                    subtitle: year.isNotEmpty
-                                        ? Text(
-                                            year,
-                                            style: const TextStyle(
-                                                color: kGray, fontSize: 11),
-                                          )
-                                        : null,
-                                    onTap: () async {
-                                      setModalState(() {
-                                        selectedId = slug;
-                                        selectedTitle = name;
-                                        if (poster.isNotEmpty) {
-                                          selectedPoster = poster;
-                                        }
-                                        selectedStreamUrl = '';
-                                        showMovieSearch = false;
-                                        isLoadingMovieDetail = true;
-                                      });
-                                      final resolved =
-                                          await _resolveMovieStreamUrl(slug);
-                                      if (ctx.mounted) {
+                                      title: Text(
+                                        name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      subtitle: year.isNotEmpty
+                                          ? Text(
+                                              year,
+                                              style: const TextStyle(
+                                                  color: kGray, fontSize: 11),
+                                            )
+                                          : null,
+                                      onTap: () async {
                                         setModalState(() {
-                                          selectedStreamUrl = resolved;
-                                          isLoadingMovieDetail = false;
+                                          selectedId = slug;
+                                          selectedTitle = name;
+                                          if (poster.isNotEmpty) {
+                                            selectedPoster = poster;
+                                          }
+                                          selectedStreamUrl = '';
+                                          showMovieSearch = false;
+                                          isLoadingMovieDetail = true;
                                         });
-                                      }
-                                    },
-                                  );
-                                },
-                              ),
-                      ),
+                                        final resolved =
+                                            await _resolveMovieStreamUrl(slug);
+                                        if (ctx.mounted) {
+                                          setModalState(() {
+                                            selectedStreamUrl = resolved;
+                                            isLoadingMovieDetail = false;
+                                          });
+                                        }
+                                      },
+                                    );
+                                  },
+                                ),
+                        ),
+                      ],
                     ],
                     const SizedBox(height: 12),
                     TextField(
@@ -814,6 +799,13 @@ class _ScreenWatchPartyLobbyState extends State<ScreenWatchPartyLobby> {
                         onPressed: isSubmitting
                             ? null
                             : () async {
+                                if (selectedId.isEmpty) {
+                                  _showSnack(
+                                    'Vui lòng tìm và chọn một bộ phim.',
+                                    isError: true,
+                                  );
+                                  return;
+                                }
                                 final roomName = roomNameController.text.trim();
                                 if (roomName.isEmpty) {
                                   _showSnack('Vui lòng nhập tên phòng.',

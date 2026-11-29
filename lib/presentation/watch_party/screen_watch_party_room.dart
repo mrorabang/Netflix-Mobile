@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -18,7 +19,23 @@ import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 class _FloatingEmoji {
   final int id;
   final String emoji;
-  _FloatingEmoji(this.id, this.emoji);
+  final double startXFraction;
+  final double swayAmplitude;
+  final double swayFrequency;
+  final double swayPhase;
+  final double size;
+  final int durationMs;
+
+  _FloatingEmoji({
+    required this.id,
+    required this.emoji,
+    required this.startXFraction,
+    required this.swayAmplitude,
+    required this.swayFrequency,
+    required this.swayPhase,
+    required this.size,
+    required this.durationMs,
+  });
 }
 
 class ScreenWatchPartyRoom extends StatefulWidget {
@@ -52,10 +69,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   bool _showOverlayChat = true;
   bool _chatOverlayMuted = false;
   bool _showFullscreenUi = true;
+  bool _showPortraitUi = true;
   bool _showLandscapeEmojiBar = false;
   bool _isLeavingConfirmed = false;
   bool _isConfirmDialogOpen = false;
   Timer? _fullscreenUiHideTimer;
+  Timer? _portraitUiHideTimer;
   Timer? _chatToastHideTimer;
   int _activeTab = 0; // 0: Chat, 1: Members (in portrait)
   int _lastStateVersion = 0;
@@ -66,6 +85,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
   final List<WatchPartyMessage> _messages = [];
   final List<_FloatingEmoji> _floatingEmojis = [];
+  final math.Random _rng = math.Random();
   int _emojiCounter = 0;
 
   Timer? _heartbeatTimer;
@@ -90,6 +110,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _initVideoForRoom(_room, isLateJoin: true);
     _bindSocketStreams();
     _startTimers();
+    _schedulePortraitUiHide();
   }
 
   @override
@@ -97,6 +118,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _heartbeatTimer?.cancel();
     _driftTimer?.cancel();
     _fullscreenUiHideTimer?.cancel();
+    _portraitUiHideTimer?.cancel();
     _chatToastHideTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
@@ -594,10 +616,21 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
   void _spawnFloatingEmoji(String emoji) {
     final id = ++_emojiCounter;
+    final durationMs = 2200 + _rng.nextInt(600);
+    final item = _FloatingEmoji(
+      id: id,
+      emoji: emoji,
+      startXFraction: 0.12 + _rng.nextDouble() * 0.76,
+      swayAmplitude: 20.0 + _rng.nextDouble() * 26.0,
+      swayFrequency: 1.5 + _rng.nextDouble() * 1.1,
+      swayPhase: _rng.nextDouble() * 2 * math.pi,
+      size: 28.0 + _rng.nextDouble() * 8.0,
+      durationMs: durationMs,
+    );
     setState(() {
-      _floatingEmojis.add(_FloatingEmoji(id, emoji));
+      _floatingEmojis.add(item);
     });
-    Future.delayed(const Duration(milliseconds: 1800), () {
+    Future.delayed(Duration(milliseconds: durationMs + 150), () {
       if (!mounted) return;
       setState(() {
         _floatingEmojis.removeWhere((e) => e.id == id);
@@ -1104,9 +1137,88 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-        body: isLandscape ? _buildLandscapeView() : _buildPortraitView(),
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            isLandscape ? _buildLandscapeView() : _buildPortraitView(),
+            if (_floatingEmojis.isNotEmpty) _buildFloatingEmojisOverlay(),
+          ],
+        ),
       ),
     );
+  }
+
+  Widget _buildFloatingEmojisOverlay() {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final maxW = constraints.maxWidth;
+            final maxH = constraints.maxHeight;
+            final travelH = maxH * 0.68;
+            return Stack(
+              clipBehavior: Clip.none,
+              children: _floatingEmojis.map((e) {
+                final baseLeft = (maxW * e.startXFraction)
+                    .clamp(24.0, (maxW - 56.0).clamp(24.0, maxW));
+                return TweenAnimationBuilder<double>(
+                  key: ValueKey(e.id),
+                  tween: Tween(begin: 0.0, end: 1.0),
+                  duration: Duration(milliseconds: e.durationMs),
+                  curve: Curves.easeOutCubic,
+                  builder: (_, t, child) {
+                    final dy = -travelH * t;
+                    final dx = math.sin(
+                          t * math.pi * 2 * e.swayFrequency + e.swayPhase,
+                        ) *
+                        e.swayAmplitude *
+                        (0.35 + 0.65 * t);
+                    final scale = t < 0.18
+                        ? 0.65 + (t / 0.18) * 0.47
+                        : (1.12 - ((t - 0.18) / 0.82) * 0.18);
+                    final opacity = t < 0.12
+                        ? (t / 0.12).clamp(0.0, 1.0)
+                        : (1.0 - ((t - 0.12) / 0.88)).clamp(0.0, 1.0);
+                    return Positioned(
+                      left: baseLeft,
+                      bottom: 20,
+                      child: Transform.translate(
+                        offset: Offset(dx, dy),
+                        child: Transform.scale(
+                          scale: scale,
+                          child: Opacity(opacity: opacity, child: child),
+                        ),
+                      ),
+                    );
+                  },
+                  child: Text(
+                    e.emoji,
+                    style: TextStyle(fontSize: e.size),
+                  ),
+                );
+              }).toList(),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  void _schedulePortraitUiHide() {
+    _portraitUiHideTimer?.cancel();
+    _portraitUiHideTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && _showPortraitUi) {
+        setState(() => _showPortraitUi = false);
+      }
+    });
+  }
+
+  void _setPortraitUiVisible(bool visible) {
+    _portraitUiHideTimer?.cancel();
+    setState(() => _showPortraitUi = visible);
+    if (visible) {
+      _schedulePortraitUiHide();
+    }
   }
 
   void _scheduleFullscreenUiHide() {
@@ -1133,13 +1245,22 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   }
 
   Widget _buildVideoStage({required bool isLandscape}) {
-    final showChrome = !isLandscape || _showFullscreenUi;
+    final showChrome = isLandscape ? _showFullscreenUi : _showPortraitUi;
     return Stack(
       fit: StackFit.expand,
       children: [
         Container(color: Colors.black),
         if (_webController != null)
           WebViewWidget(controller: _webController!),
+
+        // Bắt chạm trên vùng video ở chế độ chưa mở toàn màn hình để hiện/ẩn thanh player
+        if (!isLandscape && !_useEmbedFallback)
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: () => _setPortraitUiVisible(!_showPortraitUi),
+            ),
+          ),
 
         if (_playerIsBuffering && _videoError == null && !_useEmbedFallback)
           const Center(
@@ -1210,37 +1331,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
               ],
             ),
           ),
-
-        // Floating Emoji Reactions
-        Positioned(
-          right: 20,
-          bottom: 54,
-          child: IgnorePointer(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: _floatingEmojis
-                  .map(
-                    (e) => TweenAnimationBuilder<double>(
-                      key: ValueKey(e.id),
-                      tween: Tween(begin: 0.0, end: 1.0),
-                      duration: const Duration(milliseconds: 1600),
-                      builder: (_, t, child) => Transform.translate(
-                        offset: Offset(0, -60 * t),
-                        child: Opacity(opacity: 1.0 - t, child: child),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Text(
-                          e.emoji,
-                          style: const TextStyle(fontSize: 28),
-                        ),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
-        ),
 
         // Top Bar Overlay
         if (showChrome)
@@ -1318,7 +1408,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                       SystemChrome.setPreferredOrientations(
                         const [DeviceOrientation.portraitUp],
                       );
+                      _setPortraitUiVisible(true);
                     } else {
+                      _portraitUiHideTimer?.cancel();
                       SystemChrome.setEnabledSystemUIMode(
                         SystemUiMode.immersiveSticky,
                       );
@@ -1370,6 +1462,11 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   Widget _buildHostControls() {
     final pos = _playerCurrentSec;
     final dur = _playerDurationSec;
+    void bumpHideTimers() {
+      _schedulePortraitUiHide();
+      if (_showFullscreenUi) _scheduleFullscreenUiHide();
+    }
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
@@ -1385,12 +1482,18 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                   : Icons.play_arrow_rounded,
               color: Colors.white,
             ),
-            onPressed: _togglePlayPause,
+            onPressed: () {
+              bumpHideTimers();
+              _togglePlayPause();
+            },
           ),
           IconButton(
             icon: const Icon(Icons.replay_10_rounded,
                 color: Colors.white, size: 20),
-            onPressed: () => _seekToSeconds(pos - 10),
+            onPressed: () {
+              bumpHideTimers();
+              _seekToSeconds(pos - 10);
+            },
           ),
           Expanded(
             child: Slider(
@@ -1399,8 +1502,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
               max: dur > 0 ? dur : 1.0,
               activeColor: kNetflixRed,
               inactiveColor: Colors.white24,
-              onChangeEnd: _seekToSeconds,
+              onChangeEnd: (v) {
+                bumpHideTimers();
+                _seekToSeconds(v);
+              },
               onChanged: (v) {
+                bumpHideTimers();
                 setState(() => _playerCurrentSec = v);
               },
             ),
@@ -1408,7 +1515,10 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           IconButton(
             icon: const Icon(Icons.forward_10_rounded,
                 color: Colors.white, size: 20),
-            onPressed: () => _seekToSeconds(pos + 10),
+            onPressed: () {
+              bumpHideTimers();
+              _seekToSeconds(pos + 10);
+            },
           ),
         ],
       ),
@@ -1423,32 +1533,31 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             aspectRatio: 16 / 9,
             child: _buildVideoStage(isLandscape: false),
           ),
-          // Thanh công cụ gọn: Mic + Tab Chat / Thành viên
+          // Thanh công cụ căn đều 3 mục: Mic / Chat / Thành viên
           Container(
             color: kSurfaceColor,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Row(
               children: [
-                _buildMicButton(),
-                const Spacer(),
-                TextButton(
-                  onPressed: () => setState(() => _activeTab = 0),
-                  child: Text(
-                    'Chat',
-                    style: TextStyle(
-                      color: _activeTab == 0 ? kNetflixRed : kGray,
-                      fontWeight: FontWeight.w700,
-                    ),
+                Expanded(
+                  child: _buildMicButton(fullWidth: true),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _buildPortraitToolbarTab(
+                    icon: Icons.chat_bubble_rounded,
+                    label: 'Chat',
+                    selected: _activeTab == 0,
+                    onTap: () => setState(() => _activeTab = 0),
                   ),
                 ),
-                TextButton(
-                  onPressed: () => setState(() => _activeTab = 1),
-                  child: Text(
-                    'Thành viên (${_room.effectiveMemberCount}/5)',
-                    style: TextStyle(
-                      color: _activeTab == 1 ? kNetflixRed : kGray,
-                      fontWeight: FontWeight.w700,
-                    ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _buildPortraitToolbarTab(
+                    icon: Icons.people_alt_rounded,
+                    label: 'Thành viên (${_room.effectiveMemberCount}/5)',
+                    selected: _activeTab == 1,
+                    onTap: () => setState(() => _activeTab = 1),
                   ),
                 ),
               ],
@@ -1689,7 +1798,52 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     );
   }
 
-  Widget _buildMicButton() {
+  Widget _buildPortraitToolbarTab({
+    required IconData icon,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0x2AE50914) : kCardColor,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: selected ? kNetflixRed : Colors.white12,
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 16,
+              color: selected ? kNetflixRed : kGray,
+            ),
+            const SizedBox(width: 5),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: selected ? Colors.white : kGray,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMicButton({bool fullWidth = false}) {
     return GestureDetector(
       onTap: _toggleMic,
       child: Tooltip(
@@ -1697,12 +1851,16 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             ? 'Chủ phòng đã tắt mic của bạn'
             : (_isMuted ? 'Bật mic' : 'Tắt mic'),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          height: fullWidth ? 36 : null,
+          padding: EdgeInsets.symmetric(
+            horizontal: fullWidth ? 8 : 10,
+            vertical: fullWidth ? 0 : 6,
+          ),
           decoration: BoxDecoration(
             color: _isForceMuted
                 ? const Color(0x33EF4444)
                 : (_isMuted ? kCardColor : const Color(0x3322C55E)),
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: BorderRadius.circular(18),
             border: Border.all(
               color: _isForceMuted
                   ? Colors.redAccent
@@ -1710,7 +1868,8 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             ),
           ),
           child: Row(
-            mainAxisSize: MainAxisSize.min,
+            mainAxisSize: fullWidth ? MainAxisSize.max : MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Icon(
                 _isForceMuted
@@ -1721,15 +1880,19 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                     ? Colors.redAccent
                     : (_isMuted ? kGray : const Color(0xFF22C55E)),
               ),
-              const SizedBox(width: 4),
-              Text(
-                _isForceMuted
-                    ? 'Bị khóa mic'
-                    : (_isMuted ? 'Mic tắt' : 'Đang bật'),
-                style: TextStyle(
-                  color: _isForceMuted ? Colors.redAccent : Colors.white,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  _isForceMuted
+                      ? 'Bị khóa mic'
+                      : (_isMuted ? 'Mic tắt' : 'Đang bật'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: _isForceMuted ? Colors.redAccent : Colors.white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -1799,22 +1962,24 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Dãy icon thả cảm xúc đặt gọn ngay trên ô nhập & nút gửi
+              // Dãy icon thả cảm xúc căn đều chiều ngang ngay trên ô nhập & nút gửi
               Row(
-                mainAxisAlignment: MainAxisAlignment.end,
                 children: ['❤️', '😂', '😮', '🔥', '👏']
                     .map(
-                      (e) => GestureDetector(
-                        onTap: () => _sendReaction(e),
-                        child: Container(
-                          margin: const EdgeInsets.only(left: 6, bottom: 6),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: kCardColor,
-                            borderRadius: BorderRadius.circular(14),
+                      (e) => Expanded(
+                        child: GestureDetector(
+                          onTap: () => _sendReaction(e),
+                          child: Container(
+                            margin: const EdgeInsets.fromLTRB(3, 0, 3, 8),
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: kCardColor,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: Colors.white10),
+                            ),
+                            child: Text(e, style: const TextStyle(fontSize: 18)),
                           ),
-                          child: Text(e, style: const TextStyle(fontSize: 17)),
                         ),
                       ),
                     )
