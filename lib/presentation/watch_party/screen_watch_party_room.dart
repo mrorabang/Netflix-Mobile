@@ -58,6 +58,8 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   WebViewController? _webController;
   bool _useEmbedFallback = false;
   bool _isVideoReady = false;
+  bool _isVoiceBridgeReady = false;
+  final List<Map<String, dynamic>> _pendingVoiceSignals = [];
   bool _playerIsPlaying = false;
   bool _playerIsBuffering = true;
   bool _needsUserTap = false;
@@ -178,6 +180,23 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     return wv;
   }
 
+  void _flushPendingVoiceSignals() {
+    if (_webController == null || _useEmbedFallback || !_isVoiceBridgeReady) {
+      return;
+    }
+    if (_pendingVoiceSignals.isEmpty) return;
+    final queued = List<Map<String, dynamic>>.from(_pendingVoiceSignals);
+    _pendingVoiceSignals.clear();
+    for (final item in queued) {
+      final fromId = (item['fromUserId'] ?? '').toString();
+      final signal = item['signal'];
+      if (fromId.isEmpty || signal == null) continue;
+      _webController!.runJavaScript(
+        'if (window.wpVoice) window.wpVoice.handleSignal(${jsonEncode(fromId)}, ${jsonEncode(signal)});',
+      );
+    }
+  }
+
   void _syncVoicePeersToWebView() {
     if (_webController == null || _useEmbedFallback) return;
     final idsJson = jsonEncode(_room.members.map((m) => m.userId).toList());
@@ -240,10 +259,17 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
         if (type == 'ready') {
           _isVideoReady = true;
+          _isVoiceBridgeReady = true;
           _videoError = null;
           _syncVoicePeersToWebView();
+          _flushPendingVoiceSignals();
         } else if (type == 'playing') {
           _isVideoReady = true;
+          if (!_isVoiceBridgeReady) {
+            _isVoiceBridgeReady = true;
+            _syncVoicePeersToWebView();
+            _flushPendingVoiceSignals();
+          }
           _playerIsPlaying = true;
           _playerIsBuffering = false;
           _needsUserTap = false;
@@ -302,6 +328,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _lastHardSeekAt = DateTime.now();
 
     setState(() {
+      _isVoiceBridgeReady = false;
       _isVideoReady = false;
       _playerIsBuffering = true;
       _needsUserTap = false;
@@ -451,10 +478,14 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     }));
 
     _subs.add(_service.voiceSignalStream.listen((data) {
-      if (!mounted || _webController == null || _useEmbedFallback) return;
+      if (!mounted || _useEmbedFallback) return;
       final fromId = (data['fromUserId'] ?? '').toString();
       final signal = data['signal'];
       if (fromId.isEmpty || signal == null) return;
+      if (_webController == null || !_isVoiceBridgeReady) {
+        _pendingVoiceSignals.add({'fromUserId': fromId, 'signal': signal});
+        return;
+      }
       _webController!.runJavaScript(
         'if (window.wpVoice) window.wpVoice.handleSignal(${jsonEncode(fromId)}, ${jsonEncode(signal)});',
       );
