@@ -79,14 +79,45 @@ class _ScreenWatchPartyLobbyState extends State<ScreenWatchPartyLobby> {
     }));
 
     _subs.add(_service.roomErrorStream.listen(_handleRoomError));
+    _subs.add(_service.deepLinkRoomStream.listen(_handleDeepLinkRoomJoin));
 
     _refreshRooms();
 
-    if (widget.initialMovieId != null && widget.initialMovieId!.isNotEmpty) {
+    final pendingDeepLinkRoom = _service.consumePendingDeepLinkRoomId();
+    if (pendingDeepLinkRoom != null && pendingDeepLinkRoom.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _handleDeepLinkRoomJoin(pendingDeepLinkRoom);
+      });
+    } else if (widget.initialMovieId != null &&
+        widget.initialMovieId!.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _showCreateRoomSheet();
       });
     }
+  }
+
+  Future<void> _handleDeepLinkRoomJoin(String roomId) async {
+    final code = roomId.trim().toUpperCase();
+    if (code.isEmpty || !mounted || _navigatedToRoom) return;
+    _pendingJoinRoomId = code;
+    try {
+      final dio = Dio(BaseOptions(connectTimeout: 6000, receiveTimeout: 6000));
+      final resp =
+          await dio.get('${WatchPartyConfig.serverUrl}/api/rooms/$code/info');
+      if (!mounted) return;
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final info = Map<String, dynamic>.from(resp.data as Map);
+        final requiresPasscode = info['requiresPasscode'] == true ||
+            (info['visibility']?.toString().toUpperCase() == 'PRIVATE');
+        if (requiresPasscode) {
+          _showPasscodeDialog(code);
+          return;
+        }
+      }
+    } catch (_) {
+      // Nếu lỗi mạng hoặc 404, vẫn thử joinRoom để server trả thông báo chính xác
+    }
+    _service.joinRoom(roomId: code);
   }
 
   @override

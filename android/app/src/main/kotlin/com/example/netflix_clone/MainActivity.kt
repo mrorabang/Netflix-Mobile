@@ -15,12 +15,22 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.example.netflix_clone/cast"
+    private var methodChannel: MethodChannel? = null
+    private var initialDeepLink: String? = null
     private var pendingAudioPermissionResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+        initialDeepLink = intent?.dataString
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        methodChannel = channel
+        channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "getInitialDeepLink" -> {
+                    val link = initialDeepLink
+                    initialDeepLink = null
+                    result.success(link)
+                }
                 "requestAudioPermission" -> {
                     val granted = ContextCompat.checkSelfPermission(
                         this,
@@ -69,6 +79,15 @@ class MainActivity: FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val link = intent.dataString
+        if (!link.isNullOrEmpty()) {
+            methodChannel?.invokeMethod("onDeepLink", link)
         }
     }
 

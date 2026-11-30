@@ -23,7 +23,10 @@ class WatchPartyService {
   String? _userId;
   String? _username;
   String? _activeRoomId;
+  String? _activeRoomPasscode;
+  String? _pendingDeepLinkRoomId;
   Timer? _pingTimer;
+  Timer? _keepAliveTimer;
 
   int _rttMs = 60;
   int _clockOffsetMs = 0;
@@ -38,6 +41,7 @@ class WatchPartyService {
 
   // Stream controllers for Watch Party events
   final _connectionController = StreamController<bool>.broadcast();
+  final _deepLinkRoomController = StreamController<String>.broadcast();
   final _lobbyRoomsController =
       StreamController<List<WatchPartyRoom>>.broadcast();
   final _roomStateController = StreamController<WatchPartyRoom>.broadcast();
@@ -62,6 +66,40 @@ class WatchPartyService {
   final _voicePeerDisconnectController = StreamController<String>.broadcast();
 
   Stream<bool> get connectionStream => _connectionController.stream;
+  Stream<String> get deepLinkRoomStream => _deepLinkRoomController.stream;
+  String? get activeRoomPasscode => _activeRoomPasscode;
+
+  String? consumePendingDeepLinkRoomId() {
+    final id = _pendingDeepLinkRoomId;
+    _pendingDeepLinkRoomId = null;
+    return id;
+  }
+
+  static String? extractRoomIdFromLink(String? rawUrl) {
+    if (rawUrl == null || rawUrl.trim().isEmpty) return null;
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null) return null;
+    final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    // netlich://watch-party/ROOMID
+    if (uri.scheme == 'netlich' && uri.host == 'watch-party' && segments.isNotEmpty) {
+      return segments.first.toUpperCase();
+    }
+    // https://.../join/ROOMID or https://.../watch-party/ROOMID
+    for (int i = 0; i < segments.length - 1; i++) {
+      final seg = segments[i].toLowerCase();
+      if (seg == 'join' || seg == 'watch-party') {
+        return segments[i + 1].toUpperCase();
+      }
+    }
+    return null;
+  }
+
+  void handleIncomingDeepLink(String? rawUrl) {
+    final roomId = extractRoomIdFromLink(rawUrl);
+    if (roomId == null || roomId.isEmpty) return;
+    _pendingDeepLinkRoomId = roomId;
+    _deepLinkRoomController.add(roomId);
+  }
   Stream<List<WatchPartyRoom>> get lobbyRoomsStream =>
       _lobbyRoomsController.stream;
   Stream<WatchPartyRoom> get roomStateStream => _roomStateController.stream;
@@ -141,6 +179,17 @@ class WatchPartyService {
       _connectionController.add(true);
       _sendPingSync();
       _startPingTimer();
+      _startHttpKeepAliveTimer();
+      // Tự động rejoin phòng nếu socket vừa reconnect (tránh bị out sau 15-20 phút)
+      if (_activeRoomId != null && _activeRoomId!.isNotEmpty) {
+        socket.emit('JOIN_ROOM', {
+          'userId': getOrCreateUserId(),
+          'username': username,
+          'roomId': _activeRoomId,
+          if (_activeRoomPasscode != null && _activeRoomPasscode!.isNotEmpty)
+            'passcode': _activeRoomPasscode,
+        });
+      }
       fetchLobbyRooms();
     });
 
@@ -148,6 +197,7 @@ class WatchPartyService {
       _isConnected = false;
       _connectionController.add(false);
       _pingTimer?.cancel();
+      _keepAliveTimer?.cancel();
     });
 
     socket.onConnectError((err) {
@@ -361,6 +411,18 @@ class WatchPartyService {
     return [];
   }
 
+  void _startHttpKeepAliveTimer() {
+    _keepAliveTimer?.cancel();
+    // Ping HTTP /health mỗi 4 phút khi đang trong phòng để Render free-tier không ngủ/rớt kết nối
+    _keepAliveTimer = Timer.periodic(const Duration(minutes: 4), (_) {
+      if (_activeRoomId == null || _activeRoomId!.isEmpty) return;
+      _dio.get('${WatchPartyConfig.serverUrl}/health').catchError((_) => Response(
+            requestOptions: RequestOptions(path: '/health'),
+            statusCode: 0,
+          ));
+    });
+  }
+
   void createRoom({
     required String movieId,
     String? episodeId,
@@ -372,6 +434,8 @@ class WatchPartyService {
     String? passcode,
     bool forceCloseOldRoom = false,
   }) {
+    _activeRoomPasscode =
+        (passcode != null && passcode.isNotEmpty) ? passcode : null;
     connect();
     _socket?.emit('CREATE_ROOM', {
       'userId': getOrCreateUserId(),
@@ -392,6 +456,10 @@ class WatchPartyService {
     required String roomId,
     String? passcode,
   }) {
+    _activeRoomId = roomId;
+    if (passcode != null && passcode.isNotEmpty) {
+      _activeRoomPasscode = passcode;
+    }
     connect();
     _socket?.emit('JOIN_ROOM', {
       'userId': getOrCreateUserId(),
@@ -408,6 +476,7 @@ class WatchPartyService {
     });
     if (_activeRoomId == roomId) {
       _activeRoomId = null;
+      _activeRoomPasscode = null;
     }
   }
 

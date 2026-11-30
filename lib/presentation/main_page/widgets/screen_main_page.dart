@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:netflix_clone/application/home/home_bloc.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
+import 'package:netflix_clone/infrastructure/watch_party/watch_party_service.dart';
 import 'package:netflix_clone/presentation/home/Screen_home.dart';
 import 'package:netflix_clone/presentation/main_page/widgets/bottom_nav.dart';
 import 'package:netflix_clone/presentation/main_page/widgets/tv_side_nav.dart';
@@ -18,6 +20,8 @@ class ScreenMainPage extends StatefulWidget {
 }
 
 class _ScreenMainPageState extends State<ScreenMainPage> {
+  static const _deepLinkChannel = MethodChannel('com.example.netflix_clone/cast');
+
   late final List<Widget> _pages = const [
     ScreenHome(key: PageStorageKey('home_screen')),
     ScreenNewAndHot(key: PageStorageKey('new_and_hot_screen')),
@@ -34,6 +38,7 @@ class _ScreenMainPageState extends State<ScreenMainPage> {
   @override
   void initState() {
     super.initState();
+    _initDeepLinks();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final homeBloc = context.read<HomeBloc>();
@@ -41,6 +46,28 @@ class _ScreenMainPageState extends State<ScreenMainPage> {
         homeBloc.add(const GetHomeScreenData());
       }
     });
+  }
+
+  Future<void> _initDeepLinks() async {
+    _deepLinkChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onDeepLink') {
+        _handleDeepLinkUrl(call.arguments?.toString());
+      }
+    });
+    try {
+      final initialLink =
+          await _deepLinkChannel.invokeMethod<String>('getInitialDeepLink');
+      _handleDeepLinkUrl(initialLink);
+    } catch (_) {
+      // Bỏ qua trên nền tảng không hỗ trợ
+    }
+  }
+
+  void _handleDeepLinkUrl(String? rawUrl) {
+    final roomId = WatchPartyService.extractRoomIdFromLink(rawUrl);
+    if (roomId == null || roomId.isEmpty) return;
+    indexChangeNotifier.value = 3; // Chuyển sang tab Watch Party
+    WatchPartyService.instance.handleIncomingDeepLink(rawUrl);
   }
 
   @override

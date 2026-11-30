@@ -12,6 +12,7 @@ import 'package:netflix_clone/domain/description/description_service.dart';
 import 'package:netflix_clone/domain/watch_party/models/watch_party_models.dart';
 import 'package:netflix_clone/infrastructure/watch_party/watch_party_service.dart';
 import 'package:netflix_clone/presentation/watch_party/watch_party_hls_html.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
@@ -1101,6 +1102,26 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     );
   }
 
+  Future<void> _shareRoom() async {
+    _schedulePortraitUiHide();
+    if (_showFullscreenUi) _scheduleFullscreenUiHide();
+    final baseUrl = WatchPartyConfig.serverUrl.replaceFirst(RegExp(r'/+$'), '');
+    final inviteUrl = '$baseUrl/join/${_room.roomId}';
+    final pin = _service.activeRoomPasscode;
+    final buffer = StringBuffer()
+      ..writeln('🎬 Mời bạn vào phòng Xem Chung "${_room.roomName}" trên Nét Lích!')
+      ..writeln('Phim: ${_room.movieTitle}')
+      ..writeln('Mã phòng: #${_room.roomId}');
+    if (_room.isPrivate && pin != null && pin.isNotEmpty) {
+      buffer.writeln('Mã PIN: $pin');
+    }
+    buffer.write('👉 Bấm để vào phòng ngay: $inviteUrl');
+    await Share.share(
+      buffer.toString(),
+      subject: 'Mời vào phòng Xem Chung #${_room.roomId}',
+    );
+  }
+
   Future<void> _leaveRoom() async {
     if (_isConfirmDialogOpen || !mounted) return;
     _isConfirmDialogOpen = true;
@@ -1400,6 +1421,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                       style: TextStyle(color: Colors.amber, fontSize: 12),
                     ),
                   ),
+                IconButton(
+                  tooltip: 'Chia sẻ phòng (Zalo / Link)',
+                  icon: const Icon(Icons.share_rounded,
+                      color: Colors.white, size: 20),
+                  onPressed: _shareRoom,
+                ),
                 if (_isHost)
                   IconButton(
                     tooltip: 'Đổi phim',
