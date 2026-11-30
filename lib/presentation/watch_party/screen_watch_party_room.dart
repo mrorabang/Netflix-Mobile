@@ -114,6 +114,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _bindSocketStreams();
     _startTimers();
     _schedulePortraitUiHide();
+    // Đồng bộ trạng thái mic OFF mặc định lên server khi vừa vào phòng
+    _service.emitVoiceState(
+      roomId: _room.roomId,
+      isMuted: true,
+      isSpeaking: false,
+    );
   }
 
   @override
@@ -499,7 +505,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     }));
 
     _subs.add(_service.userVoiceStateStream.listen((ev) {
-      if (!mounted || ev.roomId != _room.roomId) return;
+      if (!mounted || (ev.roomId.isNotEmpty && ev.roomId != _room.roomId)) {
+        return;
+      }
       setState(() {
         final updated = _room.members.map((m) {
           if (m.userId != ev.userId) return m;
@@ -1612,7 +1620,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             aspectRatio: 16 / 9,
             child: _buildVideoStage(isLandscape: false),
           ),
-          // Thanh công cụ căn đều 3 mục: Mic / Chat / Thành viên
+          // Hàng ngang Avatar tròn của Host & thành viên (đặt trên thanh công cụ)
+          _buildVoiceAvatarsRow(),
+          // Thanh công cụ căn đều 3 mục: Mic / Chat / Members
           Container(
             color: kSurfaceColor,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -1634,7 +1644,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                 Expanded(
                   child: _buildPortraitToolbarTab(
                     icon: Icons.people_alt_rounded,
-                    label: 'Thành viên (${_room.effectiveMemberCount}/5)',
+                    label: 'Members (${_room.effectiveMemberCount}/5)',
                     selected: _activeTab == 1,
                     onTap: () => setState(() => _activeTab = 1),
                   ),
@@ -1649,6 +1659,55 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildVoiceAvatarsRow() {
+    if (_room.members.isEmpty) return const SizedBox.shrink();
+    // Xếp Host lên đầu tiên, sau đó đến các thành viên khác
+    final sorted = List<WatchPartyMember>.from(_room.members)
+      ..sort((a, b) {
+        final aHost = a.userId == _room.hostId ? 0 : 1;
+        final bHost = b.userId == _room.hostId ? 0 : 1;
+        return aHost.compareTo(bHost);
+      });
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 5, 12, 5),
+      decoration: const BoxDecoration(
+        color: Color(0xFF111118),
+        border: Border(
+          top: BorderSide(color: Colors.white10, width: 0.6),
+          bottom: BorderSide(color: Colors.white10, width: 0.6),
+        ),
+      ),
+      child: SizedBox(
+        height: 54,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: sorted.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 10),
+          itemBuilder: (_, idx) {
+            final m = sorted[idx];
+            final isMe = m.userId == _myUserId;
+            final isHostMember = m.userId == _room.hostId;
+            final isForceMuted = isMe ? _isForceMuted : m.isForceMuted;
+            final isMuted = isMe ? _isMuted : m.isMuted;
+            final micOn = !isMuted && !isForceMuted;
+            return _VoiceAvatarChip(
+              key: ValueKey(m.userId),
+              userId: m.userId,
+              username: isMe ? '${m.username} (Bạn)' : m.username,
+              isHost: isHostMember,
+              micOn: micOn,
+              isSpeaking: m.isSpeaking && micOn,
+              isForceMuted: isForceMuted,
+              onTap: isMe ? _toggleMic : null,
+            );
+          },
+        ),
       ),
     );
   }
@@ -2226,6 +2285,245 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           ),
         );
       },
+    );
+  }
+}
+
+class _VoiceAvatarChip extends StatefulWidget {
+  final String userId;
+  final String username;
+  final bool isHost;
+  final bool micOn;
+  final bool isSpeaking;
+  final bool isForceMuted;
+  final VoidCallback? onTap;
+
+  const _VoiceAvatarChip({
+    super.key,
+    required this.userId,
+    required this.username,
+    required this.isHost,
+    required this.micOn,
+    required this.isSpeaking,
+    required this.isForceMuted,
+    this.onTap,
+  });
+
+  @override
+  State<_VoiceAvatarChip> createState() => _VoiceAvatarChipState();
+}
+
+class _VoiceAvatarChipState extends State<_VoiceAvatarChip>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pulseController;
+
+  static const _avatarGradients = <List<Color>>[
+    [Color(0xFFE50914), Color(0xFF991B1B)],
+    [Color(0xFF2563EB), Color(0xFF1D4ED8)],
+    [Color(0xFF9333EA), Color(0xFF6B21A8)],
+    [Color(0xFF059669), Color(0xFF047857)],
+    [Color(0xFFD97706), Color(0xFFB45309)],
+    [Color(0xFFDB2777), Color(0xFF9D174D)],
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _pulseController = AnimationController(
+      vsync: this,
+      duration: Duration(milliseconds: widget.isSpeaking ? 1050 : 1650),
+    );
+    if (widget.micOn) {
+      _pulseController.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _VoiceAvatarChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextDuration =
+        Duration(milliseconds: widget.isSpeaking ? 1050 : 1650);
+    if (_pulseController.duration != nextDuration) {
+      _pulseController.duration = nextDuration;
+      if (widget.micOn) {
+        _pulseController.repeat();
+      }
+    }
+    if (widget.micOn && !_pulseController.isAnimating) {
+      _pulseController.repeat();
+    } else if (!widget.micOn && _pulseController.isAnimating) {
+      _pulseController.stop();
+      _pulseController.reset();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulseController.dispose();
+    super.dispose();
+  }
+
+  List<Color> _pickGradient() {
+    if (widget.isHost) return _avatarGradients[0];
+    final hash = widget.userId.codeUnits.fold<int>(0, (p, c) => p + c);
+    return _avatarGradients[(hash % (_avatarGradients.length - 1)) + 1];
+  }
+
+  Widget _buildRippleRing(double progress) {
+    final scale = 1.0 + progress * 0.52;
+    final alpha = ((1.0 - progress) * (widget.isSpeaking ? 0.85 : 0.62))
+        .clamp(0.0, 1.0);
+    return Transform.scale(
+      scale: scale,
+      child: Container(
+        width: 30,
+        height: 30,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: const Color(0xFF22C55E).withValues(alpha: alpha),
+            width: widget.isSpeaking ? 2.2 : 1.6,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = _pickGradient();
+    final initial = widget.username.trim().isNotEmpty
+        ? widget.username.trim()[0].toUpperCase()
+        : '?';
+
+    return GestureDetector(
+      onTap: widget.onTap,
+      behavior: HitTestBehavior.opaque,
+      child: SizedBox(
+        width: 52,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            SizedBox(
+              width: 42,
+              height: 38,
+              child: Stack(
+                alignment: Alignment.center,
+                clipBehavior: Clip.none,
+                children: [
+                  if (widget.micOn)
+                    AnimatedBuilder(
+                      animation: _pulseController,
+                      builder: (_, __) {
+                        final t1 = _pulseController.value;
+                        final t2 = (t1 + 0.5) % 1.0;
+                        return Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            _buildRippleRing(t1),
+                            _buildRippleRing(t2),
+                          ],
+                        );
+                      },
+                    ),
+                  Container(
+                    width: 30,
+                    height: 30,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: colors,
+                      ),
+                      border: Border.all(
+                        color: widget.isForceMuted
+                            ? Colors.redAccent
+                            : (widget.micOn
+                                ? const Color(0xFF22C55E)
+                                : Colors.white24),
+                        width: widget.micOn ? 2.0 : 1.2,
+                      ),
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      initial,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
+                  // Vương miện nhỏ cho Host
+                  if (widget.isHost)
+                    Positioned(
+                      top: 0,
+                      right: 2,
+                      child: Container(
+                        padding: const EdgeInsets.all(1.5),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF16161D),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.workspace_premium_rounded,
+                          size: 10,
+                          color: Color(0xFFF59E0B),
+                        ),
+                      ),
+                    ),
+                  // Chấm trạng thái Mic ở góc dưới phải
+                  Positioned(
+                    bottom: 1,
+                    right: 3,
+                    child: Container(
+                      width: 13,
+                      height: 13,
+                      decoration: BoxDecoration(
+                        color: widget.isForceMuted
+                            ? Colors.redAccent
+                            : (widget.micOn
+                                ? const Color(0xFF22C55E)
+                                : const Color(0xFF2A2A36)),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: const Color(0xFF111118),
+                          width: 1.3,
+                        ),
+                      ),
+                      child: Icon(
+                        widget.isForceMuted
+                            ? Icons.lock_rounded
+                            : (widget.micOn
+                                ? Icons.mic_rounded
+                                : Icons.mic_off_rounded),
+                        size: 8,
+                        color: widget.micOn || widget.isForceMuted
+                            ? Colors.white
+                            : kGray,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 1),
+            Text(
+              widget.username,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: widget.micOn ? const Color(0xFF4ADE80) : Colors.white70,
+                fontSize: 9.5,
+                fontWeight:
+                    widget.isHost || widget.micOn ? FontWeight.w700 : FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

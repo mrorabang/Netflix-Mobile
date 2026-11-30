@@ -130,7 +130,7 @@ class WatchPartyMember {
       userId: (json['userId'] ?? '').toString(),
       username: (json['username'] ?? 'Thành viên').toString(),
       socketId: (json['socketId'] ?? '').toString(),
-      isMuted: json['isMuted'] == true,
+      isMuted: json['isMuted'] != false,
       isForceMuted: json['isForceMuted'] == true,
       isSpeaking: json['isSpeaking'] == true,
       joinedAt: _asInt(json['joinedAt']),
