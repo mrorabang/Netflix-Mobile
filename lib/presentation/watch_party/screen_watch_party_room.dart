@@ -10,6 +10,7 @@ import 'package:netflix_clone/core/watch_party/watch_party_config.dart';
 import 'package:netflix_clone/domain/core/di/injectable.dart';
 import 'package:netflix_clone/domain/description/description_service.dart';
 import 'package:netflix_clone/domain/watch_party/models/watch_party_models.dart';
+import 'package:netflix_clone/infrastructure/watch_party/topxx_movie_service.dart';
 import 'package:netflix_clone/infrastructure/watch_party/watch_party_service.dart';
 import 'package:netflix_clone/presentation/watch_party/watch_party_hls_html.dart';
 import 'package:share_plus/share_plus.dart';
@@ -57,6 +58,8 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   late WatchPartyRoom _room;
   WebViewController? _webController;
   bool _useEmbedFallback = false;
+  String? _allowedEmbedHost;
+  bool _embedInitialNavigating = false;
   bool _isVideoReady = false;
   bool _isVoiceBridgeReady = false;
   final List<Map<String, dynamic>> _pendingVoiceSignals = [];
@@ -154,6 +157,32 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     }
   }
 
+  String _normalizeHost(String host) {
+    final lower = host.trim().toLowerCase();
+    return lower.startsWith('www.') ? lower.substring(4) : lower;
+  }
+
+  bool _isAllowedEmbedHost(String host) {
+    if (host.isEmpty) return false;
+    final allowed = _allowedEmbedHost;
+    if (allowed != null &&
+        allowed.isNotEmpty &&
+        (host == allowed || host.endsWith('.$allowed'))) {
+      return true;
+    }
+    const knownEmbedHosts = [
+      'xhub.network',
+      'streamxx.net',
+      'player.phimapi.com',
+    ];
+    for (final known in knownEmbedHosts) {
+      if (host == known || host.endsWith('.$known')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   WebViewController _createWebViewController() {
     late final PlatformWebViewControllerCreationParams params;
     if (WebViewPlatform.instance is WebKitWebViewPlatform) {
@@ -177,6 +206,56 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     wv
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(Colors.black)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onNavigationRequest: (NavigationRequest request) {
+            if (!_useEmbedFallback || !request.isMainFrame) {
+              return NavigationDecision.navigate;
+            }
+            final uri = Uri.tryParse(request.url);
+            if (uri == null) return NavigationDecision.prevent;
+            if (uri.scheme == 'about' ||
+                uri.scheme == 'data' ||
+                uri.scheme == 'blob') {
+              return NavigationDecision.navigate;
+            }
+            if (uri.scheme != 'http' && uri.scheme != 'https') {
+              debugPrint(
+                '[WatchParty] Blocked non-HTTP embed redirect: ${request.url}',
+              );
+              return NavigationDecision.prevent;
+            }
+            final host = _normalizeHost(uri.host);
+            if (_embedInitialNavigating) {
+              // Allow initial server-side 302 redirects (e.g. xhub.network -> embed.streamxx.net)
+              if (host.isNotEmpty) {
+                _allowedEmbedHost = host;
+              }
+              return NavigationDecision.navigate;
+            }
+            if (_isAllowedEmbedHost(host)) {
+              return NavigationDecision.navigate;
+            }
+            debugPrint(
+              '[WatchParty] Blocked external embed redirect: ${request.url}',
+            );
+            return NavigationDecision.prevent;
+          },
+          onPageFinished: (String url) {
+            if (!_useEmbedFallback) return;
+            final uri = Uri.tryParse(url);
+            if (uri != null &&
+                (uri.scheme == 'http' || uri.scheme == 'https') &&
+                uri.host.isNotEmpty) {
+              final host = _normalizeHost(uri.host);
+              if (_embedInitialNavigating) {
+                _allowedEmbedHost = host;
+                _embedInitialNavigating = false;
+              }
+            }
+          },
+        ),
+      )
       ..addJavaScriptChannel(
         'WatchPartyPlayer',
         onMessageReceived: (JavaScriptMessage msg) {
@@ -371,10 +450,22 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _webController = wv;
 
     if (!isDirectStream) {
+      final parsedUri = Uri.tryParse(playableUrl);
+      _allowedEmbedHost = parsedUri != null && parsedUri.host.isNotEmpty
+          ? _normalizeHost(parsedUri.host)
+          : null;
+      _embedInitialNavigating = true;
       await wv.loadRequest(Uri.parse(playableUrl));
-      if (mounted) setState(() => _isVideoReady = true);
+      if (mounted) {
+        setState(() {
+          _isVideoReady = true;
+          _playerIsBuffering = false;
+        });
+      }
       return;
     }
+    _allowedEmbedHost = null;
+    _embedInitialNavigating = false;
 
     List<dynamic>? iceServers;
     final iceDio = Dio(
@@ -432,6 +523,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
     final wv = _webController ?? _createWebViewController();
     _webController = wv;
+    final parsedEmbedUri = Uri.tryParse(embedUrl);
+    _allowedEmbedHost =
+        parsedEmbedUri != null && parsedEmbedUri.host.isNotEmpty
+            ? _normalizeHost(parsedEmbedUri.host)
+            : null;
+    _embedInitialNavigating = true;
     wv.loadRequest(Uri.parse(embedUrl));
 
     setState(() {
@@ -862,58 +959,232 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     );
   }
 
+  int? _parseNullableInt(dynamic raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
   Future<void> _showChangeMovieDialog() async {
     if (!_isHost) return;
+    final bool canUseAdultSource = _room.isPrivate;
     final searchCtrl = TextEditingController();
-    final dio = Dio(BaseOptions(connectTimeout: 8000, receiveTimeout: 8000));
+    final gridScrollCtrl = ScrollController();
+    final dio = Dio(BaseOptions(connectTimeout: 10000, receiveTimeout: 10000));
+    final topxxService = TopxxMovieService(dio: dio);
 
     List<Map<String, dynamic>> results = [];
+    bool isAdultSource = false;
     bool isSearching = true;
+    bool isLoadingMore = false;
+    bool hasMore = false;
+    int currentPage = 1;
     bool initialLoaded = false;
     bool isLoadingEps = false;
+    bool modalOpen = true;
+    String? searchError;
+    int searchSeq = 0;
     Map<String, dynamic>? pickedMovie;
     List<Map<String, String>> pickedEpisodes = [];
     Timer? debounce;
 
     Future<void> runSearch(
       String query,
-      void Function(void Function()) setModalState,
-    ) async {
-      setModalState(() => isSearching = true);
+      void Function(void Function()) setModalState, {
+      bool loadMore = false,
+    }) async {
+      if (!modalOpen) return;
+      if (loadMore && (isSearching || isLoadingMore || !hasMore)) return;
+
+      final int targetPage = loadMore ? currentPage + 1 : 1;
+      final int reqSeq = loadMore ? searchSeq : ++searchSeq;
+      final bool useAdult = canUseAdultSource && isAdultSource;
+
+      setModalState(() {
+        if (loadMore) {
+          isLoadingMore = true;
+        } else {
+          isSearching = true;
+          isLoadingMore = false;
+          hasMore = false;
+          currentPage = 1;
+          searchError = null;
+        }
+      });
+
+      if (!loadMore && gridScrollCtrl.hasClients) {
+        gridScrollCtrl.jumpTo(0);
+      }
+
       try {
         final q = query.trim();
-        final url = q.isEmpty
-            ? 'https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=1'
-            : 'https://phimapi.com/v1/api/tim-kiem?keyword=${Uri.encodeComponent(q)}&limit=14';
-        final resp = await dio.get(url);
-        final data = resp.data;
-        final List items = q.isEmpty
-            ? (data['items'] as List? ?? [])
-            : ((data['data']?['items']) as List? ?? []);
-        final String cdn = (q.isEmpty
-                    ? data['APP_DOMAIN_CDN_IMAGE']
-                    : data['data']?['APP_DOMAIN_CDN_IMAGE'])
-                ?.toString() ??
-            'https://phimimg.com';
-        setModalState(() {
-          results = items.take(14).map<Map<String, dynamic>>((raw) {
+        final List<Map<String, dynamic>> nextResults;
+        final bool pageHasMore;
+
+        if (useAdult) {
+          final pageRes = await topxxService.fetchMoviesPage(
+            q,
+            page: targetPage,
+            perPage: 20,
+          );
+          nextResults = pageRes.items
+              .map<Map<String, dynamic>>(
+                (m) => {
+                  'slug': m.code,
+                  'name': m.title,
+                  'poster_url': m.posterUrl,
+                  'year': m.year,
+                  'quality': m.quality,
+                  'duration': m.duration,
+                  'meta': m.genreText.isNotEmpty ? m.genreText : m.subtitle,
+                  'source': 'topxx',
+                  'fallback_stream_url': m.fallbackStreamUrl ?? '',
+                },
+              )
+              .toList();
+          pageHasMore = pageRes.hasMore;
+        } else {
+          final url = q.isEmpty
+              ? 'https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=$targetPage'
+              : 'https://phimapi.com/v1/api/tim-kiem?keyword=${Uri.encodeComponent(q)}&page=$targetPage&limit=20';
+          final resp = await dio.get(url);
+          final data = resp.data is Map
+              ? Map<String, dynamic>.from(resp.data as Map)
+              : <String, dynamic>{};
+          final Map<String, dynamic>? nestedData = data['data'] is Map
+              ? Map<String, dynamic>.from(data['data'] as Map)
+              : null;
+          final List items = q.isEmpty
+              ? (data['items'] as List? ?? [])
+              : (nestedData?['items'] as List? ?? []);
+          final String cdn = (q.isEmpty
+                      ? data['APP_DOMAIN_CDN_IMAGE']
+                      : nestedData?['APP_DOMAIN_CDN_IMAGE'])
+                  ?.toString() ??
+              'https://phimimg.com';
+
+          nextResults = items.map<Map<String, dynamic>>((raw) {
             final map = Map<String, dynamic>.from(raw as Map);
             final p = (map['poster_url'] ?? map['thumb_url'] ?? '').toString();
             final fullPoster = p.startsWith('http')
                 ? p
-                : (p.isNotEmpty ? '$cdn/${p.replaceFirst(RegExp(r'^/'), '')}' : '');
+                : (p.isNotEmpty
+                    ? '$cdn/${p.replaceFirst(RegExp(r'^/'), '')}'
+                    : '');
+            final rawCats = map['category'];
+            final catNames = <String>[];
+            if (rawCats is List) {
+              for (final c in rawCats) {
+                if (c is Map) {
+                  final cn = (c['name'] ?? '').toString().trim();
+                  if (cn.isNotEmpty && !catNames.contains(cn)) {
+                    catNames.add(cn);
+                  }
+                }
+              }
+            }
+            final originName = (map['origin_name'] ?? '').toString().trim();
+            final meta = catNames.isNotEmpty
+                ? catNames.take(2).join(' • ')
+                : originName;
             return {
               'slug': (map['slug'] ?? map['_id'] ?? '').toString(),
               'name': (map['name'] ?? 'Phim').toString(),
               'poster_url': fullPoster,
-              'year': (map['year'] ?? '').toString(),
+              'year': (map['year'] ?? '').toString().trim(),
+              'quality': (map['quality'] ?? '').toString().trim(),
+              'duration':
+                  (map['episode_current'] ?? map['time'] ?? '').toString().trim(),
+              'meta': meta,
+              'source': 'phimapi',
             };
           }).toList();
+
+          if (q.isEmpty) {
+            final pag = data['pagination'] is Map
+                ? Map<String, dynamic>.from(data['pagination'] as Map)
+                : null;
+            final totalPages = _parseNullableInt(pag?['totalPages']);
+            pageHasMore = nextResults.isNotEmpty &&
+                (totalPages != null
+                    ? targetPage < totalPages
+                    : nextResults.length >= 10);
+          } else {
+            final params = nestedData?['params'] is Map
+                ? Map<String, dynamic>.from(nestedData!['params'] as Map)
+                : null;
+            final pag = params?['pagination'] is Map
+                ? Map<String, dynamic>.from(params!['pagination'] as Map)
+                : null;
+            final totalItems = _parseNullableInt(pag?['totalItems']);
+            final perPage = _parseNullableInt(pag?['totalItemsPerPage']) ?? 20;
+            pageHasMore = nextResults.isNotEmpty &&
+                (totalItems != null
+                    ? targetPage * perPage < totalItems
+                    : nextResults.length >= 20);
+          }
+        }
+
+        if (!modalOpen || reqSeq != searchSeq) return;
+        setModalState(() {
+          if (loadMore) {
+            final seen = results
+                .map((e) => (e['slug'] ?? '').toString())
+                .toSet();
+            for (final item in nextResults) {
+              final slug = (item['slug'] ?? '').toString();
+              if (slug.isEmpty || seen.add(slug)) {
+                results.add(item);
+              }
+            }
+            currentPage = targetPage;
+            hasMore = pageHasMore;
+            isLoadingMore = false;
+          } else {
+            results = nextResults;
+            currentPage = 1;
+            hasMore = pageHasMore;
+            isSearching = false;
+          }
         });
       } catch (_) {
-      } finally {
-        setModalState(() => isSearching = false);
+        if (!modalOpen || reqSeq != searchSeq) return;
+        setModalState(() {
+          if (loadMore) {
+            isLoadingMore = false;
+          } else {
+            results = [];
+            hasMore = false;
+            searchError = useAdult
+                ? 'Không thể tải danh sách Phim 18+. Vui lòng thử lại.'
+                : 'Không thể tải danh sách phim. Vui lòng thử lại.';
+            isSearching = false;
+          }
+        });
       }
+    }
+
+    void switchSource(
+      bool adult,
+      void Function(void Function()) setModalState,
+    ) {
+      if (!canUseAdultSource || isAdultSource == adult) return;
+      debounce?.cancel();
+      searchSeq++;
+      searchCtrl.clear();
+      setModalState(() {
+        isAdultSource = adult;
+        results = [];
+        currentPage = 1;
+        hasMore = false;
+        isLoadingMore = false;
+        searchError = null;
+        pickedMovie = null;
+        pickedEpisodes = [];
+        isLoadingEps = false;
+      });
+      runSearch('', setModalState);
     }
 
     Future<void> selectMovie(
@@ -921,14 +1192,44 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       BuildContext ctx,
       void Function(void Function()) setModalState,
     ) async {
-      final slug = item['slug'] as String;
-      final name = item['name'] as String;
-      final poster = item['poster_url'] as String;
+      final slug = (item['slug'] ?? '').toString();
+      final name = (item['name'] ?? 'Phim').toString();
+      final poster = (item['poster_url'] ?? '').toString();
+      final bool isTopxxItem = canUseAdultSource && item['source'] == 'topxx';
+
       setModalState(() {
         isLoadingEps = true;
+        searchError = null;
         pickedMovie = item;
         pickedEpisodes = [];
       });
+
+      if (isTopxxItem) {
+        final fallbackUrl = (item['fallback_stream_url'] ?? '').toString();
+        final streamUrl = await topxxService.resolveStreamUrl(
+          slug,
+          fallbackUrl: fallbackUrl.isNotEmpty ? fallbackUrl : null,
+        );
+        if (!modalOpen) return;
+        if (streamUrl == null || streamUrl.isEmpty) {
+          setModalState(() {
+            isLoadingEps = false;
+            pickedMovie = null;
+            searchError = 'Không thể lấy nguồn phát cho phim này.';
+          });
+          return;
+        }
+        if (ctx.mounted) Navigator.pop(ctx);
+        _service.emitHostChangeMovie(
+          roomId: _room.roomId,
+          newMovieId: slug,
+          episodeId: 'full',
+          movieTitle: name,
+          posterUrl: poster,
+          streamUrl: streamUrl,
+        );
+        return;
+      }
 
       final eps = <Map<String, String>>[];
       try {
@@ -955,7 +1256,8 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
       if (eps.isEmpty) {
         try {
-          final res = await getIt<DescriptionService>().getMovieDescription(id: slug);
+          final res =
+              await getIt<DescriptionService>().getMovieDescription(id: slug);
           res.fold((_) {}, (desc) {
             for (final ep in desc.episodeList) {
               final link = _extractDirectStreamUrl(ep.linkM3u8, ep.linkEmbed);
@@ -966,6 +1268,8 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           });
         } catch (_) {}
       }
+
+      if (!modalOpen) return;
 
       if (eps.length <= 1) {
         final streamUrl = eps.isNotEmpty
@@ -992,9 +1296,11 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       backgroundColor: kSurfaceColor,
+      constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width),
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) {
@@ -1002,199 +1308,679 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             initialLoaded = true;
             Future.microtask(() => runSearch('', setModalState));
           }
-          return SizedBox(
-          height: MediaQuery.of(ctx).size.height * 0.72,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: Colors.white24,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Row(
+          final showingEpisodePicker =
+              pickedMovie != null && pickedEpisodes.length > 1;
+          final bool activeAdult = canUseAdultSource && isAdultSource;
+          final media = MediaQuery.of(ctx);
+          final bool isWide = media.size.width >= 600;
+          final double targetHeight = media.size.height * (isWide ? 0.90 : 0.84);
+          final double availableHeight =
+              (media.size.height - media.viewInsets.bottom - 12)
+                  .clamp(280.0, media.size.height);
+          final double sheetHeight = math.min(targetHeight, availableHeight);
+
+          return Padding(
+            padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
+            child: SizedBox(
+              height: sheetHeight,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (pickedMovie != null && pickedEpisodes.length > 1)
-                      IconButton(
-                        icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
-                        onPressed: () => setModalState(() {
-                          pickedMovie = null;
-                          pickedEpisodes = [];
-                        }),
-                      ),
-                    Expanded(
-                      child: Text(
-                        pickedMovie != null && pickedEpisodes.length > 1
-                            ? 'Chọn tập: ${pickedMovie!['name']}'
-                            : 'Đổi phim / Tìm phim mới',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
+                    Center(
+                      child: Container(
+                        width: 42,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.white24,
+                          borderRadius: BorderRadius.circular(2),
                         ),
                       ),
                     ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        if (showingEpisodePicker)
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 36,
+                              minHeight: 36,
+                            ),
+                            icon: const Icon(
+                              Icons.arrow_back_rounded,
+                              color: Colors.white,
+                            ),
+                            onPressed: () => setModalState(() {
+                              pickedMovie = null;
+                              pickedEpisodes = [];
+                            }),
+                          ),
+                        Expanded(
+                          child: Text(
+                            showingEpisodePicker
+                                ? 'Chọn tập: ${pickedMovie!['name']}'
+                                : 'Đổi phim / Tìm phim mới',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
+                          tooltip: 'Đóng',
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            color: Colors.white70,
+                            size: 21,
+                          ),
+                          onPressed: () => Navigator.pop(ctx),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    if (!showingEpisodePicker) ...[
+                      if (canUseAdultSource) ...[
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _buildMovieSourceChip(
+                                label: 'Phim thường',
+                                icon: Icons.movie_outlined,
+                                selected: !isAdultSource,
+                                onTap: () => switchSource(false, setModalState),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: _buildMovieSourceChip(
+                                label: 'Phim 18+',
+                                icon: Icons.lock_outline_rounded,
+                                selected: isAdultSource,
+                                isAdultAccent: true,
+                                onTap: () => switchSource(true, setModalState),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                      ],
+                      TextField(
+                        controller: searchCtrl,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13.5,
+                        ),
+                        onChanged: (val) {
+                          setModalState(() {});
+                          debounce?.cancel();
+                          debounce = Timer(
+                            const Duration(milliseconds: 400),
+                            () => runSearch(val, setModalState),
+                          );
+                        },
+                        onSubmitted: (val) {
+                          debounce?.cancel();
+                          runSearch(val, setModalState);
+                        },
+                        decoration: InputDecoration(
+                          hintText: activeAdult
+                              ? 'Tìm phim 18+ (VD: mã phim, diễn viên)...'
+                              : 'Tìm tên phim (VD: Conan, Slime, Mai)...',
+                          hintStyle:
+                              const TextStyle(color: kGray, fontSize: 13),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 11,
+                          ),
+                          prefixIcon:
+                              const Icon(Icons.search, color: kGray, size: 20),
+                          suffixIcon: isSearching
+                              ? const Padding(
+                                  padding: EdgeInsets.all(12),
+                                  child: SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: kNetflixRed,
+                                    ),
+                                  ),
+                                )
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (searchCtrl.text.isNotEmpty)
+                                      IconButton(
+                                        icon: const Icon(
+                                          Icons.close_rounded,
+                                          color: kGray,
+                                          size: 18,
+                                        ),
+                                        onPressed: () {
+                                          debounce?.cancel();
+                                          searchCtrl.clear();
+                                          runSearch('', setModalState);
+                                        },
+                                      ),
+                                    IconButton(
+                                      icon: const Icon(
+                                        Icons.arrow_forward_rounded,
+                                        color: kNetflixRed,
+                                      ),
+                                      onPressed: () {
+                                        debounce?.cancel();
+                                        runSearch(
+                                          searchCtrl.text,
+                                          setModalState,
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ),
+                          filled: true,
+                          fillColor: kCardColor,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    if (isLoadingEps)
+                      const Expanded(
+                        child: Center(
+                          child: CircularProgressIndicator(color: kNetflixRed),
+                        ),
+                      )
+                    else if (showingEpisodePicker)
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (_, constraints) {
+                            final epCols = constraints.maxWidth >= 600 ? 6 : 4;
+                            return GridView.builder(
+                              gridDelegate:
+                                  SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: epCols,
+                                mainAxisSpacing: 8,
+                                crossAxisSpacing: 8,
+                                childAspectRatio: 2.1,
+                              ),
+                              itemCount: pickedEpisodes.length,
+                              itemBuilder: (_, i) {
+                                final ep = pickedEpisodes[i];
+                                return ElevatedButton(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: kCardColor,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                  ),
+                                  onPressed: () {
+                                    Navigator.pop(ctx);
+                                    _service.emitHostChangeMovie(
+                                      roomId: _room.roomId,
+                                      newMovieId: pickedMovie!['slug'] as String,
+                                      episodeId: ep['slug'],
+                                      movieTitle:
+                                          '${pickedMovie!['name']} - ${ep['name']}',
+                                      posterUrl:
+                                          pickedMovie!['poster_url'] as String,
+                                      streamUrl: ep['streamUrl']!,
+                                    );
+                                  },
+                                  child: Text(
+                                    ep['name']!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                );
+                              },
+                            );
+                          },
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: results.isEmpty
+                            ? Center(
+                                child: isSearching
+                                    ? const CircularProgressIndicator(
+                                        color: kNetflixRed,
+                                      )
+                                    : Text(
+                                        searchError ??
+                                            'Không tìm thấy phim phù hợp.',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: searchError != null
+                                              ? Colors.redAccent
+                                              : kGray,
+                                        ),
+                                      ),
+                              )
+                            : LayoutBuilder(
+                                builder: (_, constraints) {
+                                  final double maxW = constraints.maxWidth;
+                                  final int crossAxisCount = maxW >= 900
+                                      ? 4
+                                      : (maxW >= 580 ? 3 : 2);
+                                  const double spacing = 10.0;
+                                  final double cardWidth = (maxW -
+                                          (crossAxisCount - 1) * spacing) /
+                                      crossAxisCount;
+                                  final double imageHeight = activeAdult
+                                      ? cardWidth * (10 / 16)
+                                      : cardWidth * 1.15;
+                                  const double footerHeight = 68.0;
+                                  final double mainAxisExtent =
+                                      imageHeight + footerHeight;
+
+                                  return CustomScrollView(
+                                    controller: gridScrollCtrl,
+                                    slivers: [
+                                      SliverGrid(
+                                        gridDelegate:
+                                            SliverGridDelegateWithFixedCrossAxisCount(
+                                          crossAxisCount: crossAxisCount,
+                                          crossAxisSpacing: spacing,
+                                          mainAxisSpacing: spacing,
+                                          mainAxisExtent: mainAxisExtent,
+                                        ),
+                                        delegate: SliverChildBuilderDelegate(
+                                          (_, i) {
+                                            final item = results[i];
+                                            return _buildChangeMovieCard(
+                                              item: item,
+                                              isAdult: activeAdult,
+                                              imageHeight: imageHeight,
+                                              onTap: () => selectMovie(
+                                                item,
+                                                ctx,
+                                                setModalState,
+                                              ),
+                                            );
+                                          },
+                                          childCount: results.length,
+                                        ),
+                                      ),
+                                      SliverToBoxAdapter(
+                                        child: Padding(
+                                          padding: const EdgeInsets.only(
+                                            top: 14,
+                                            bottom: 10,
+                                          ),
+                                          child: hasMore
+                                              ? Center(
+                                                  child: SizedBox(
+                                                    width: isWide
+                                                        ? 260
+                                                        : double.infinity,
+                                                    height: 40,
+                                                    child: OutlinedButton(
+                                                      style: OutlinedButton
+                                                          .styleFrom(
+                                                        foregroundColor:
+                                                            Colors.white,
+                                                        backgroundColor:
+                                                            kCardColor,
+                                                        side: BorderSide(
+                                                          color: activeAdult
+                                                              ? const Color(
+                                                                  0x88EC4899)
+                                                              : Colors.white24,
+                                                        ),
+                                                        shape:
+                                                            RoundedRectangleBorder(
+                                                          borderRadius:
+                                                              BorderRadius
+                                                                  .circular(10),
+                                                        ),
+                                                      ),
+                                                      onPressed: isLoadingMore
+                                                          ? null
+                                                          : () => runSearch(
+                                                                searchCtrl.text,
+                                                                setModalState,
+                                                                loadMore: true,
+                                                              ),
+                                                      child: isLoadingMore
+                                                          ? const SizedBox(
+                                                              width: 18,
+                                                              height: 18,
+                                                              child:
+                                                                  CircularProgressIndicator(
+                                                                strokeWidth: 2,
+                                                                color:
+                                                                    kNetflixRed,
+                                                              ),
+                                                            )
+                                                          : const Row(
+                                                              mainAxisSize:
+                                                                  MainAxisSize
+                                                                      .min,
+                                                              children: [
+                                                                Icon(
+                                                                  Icons
+                                                                      .expand_more_rounded,
+                                                                  size: 18,
+                                                                ),
+                                                                SizedBox(
+                                                                  width: 6,
+                                                                ),
+                                                                Text(
+                                                                  'Tải thêm',
+                                                                  style:
+                                                                      TextStyle(
+                                                                    fontWeight:
+                                                                        FontWeight
+                                                                            .w700,
+                                                                    fontSize:
+                                                                        13,
+                                                                  ),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                    ),
+                                                  ),
+                                                )
+                                              : const SizedBox(height: 4),
+                                        ),
+                                      ),
+                                    ],
+                                  );
+                                },
+                              ),
+                      ),
                   ],
                 ),
-                const SizedBox(height: 10),
-                if (pickedMovie == null || pickedEpisodes.length <= 1) ...[
-                  TextField(
-                    controller: searchCtrl,
-                    style: const TextStyle(color: Colors.white, fontSize: 13.5),
-                    onChanged: (val) {
-                      debounce?.cancel();
-                      debounce = Timer(
-                        const Duration(milliseconds: 350),
-                        () => runSearch(val, setModalState),
-                      );
-                    },
-                    decoration: InputDecoration(
-                      hintText: 'Tìm tên phim (VD: Conan, Slime, Mai)...',
-                      hintStyle: const TextStyle(color: kGray, fontSize: 13),
-                      prefixIcon: const Icon(Icons.search, color: kGray, size: 20),
-                      suffixIcon: isSearching
-                          ? const Padding(
-                              padding: EdgeInsets.all(12),
-                              child: SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: kNetflixRed,
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    modalOpen = false;
+    debounce?.cancel();
+    searchCtrl.dispose();
+    gridScrollCtrl.dispose();
+  }
+
+  Widget _buildChangeMovieCard({
+    required Map<String, dynamic> item,
+    required bool isAdult,
+    required double imageHeight,
+    required VoidCallback onTap,
+  }) {
+    final poster = (item['poster_url'] ?? '').toString();
+    final name = (item['name'] ?? 'Phim').toString();
+    final year = (item['year'] ?? '').toString();
+    final quality = (item['quality'] ?? '').toString();
+    final duration = (item['duration'] ?? '').toString();
+    final meta = (item['meta'] ?? '').toString();
+    final topLeftLabel = quality.isNotEmpty ? quality : (isAdult ? '18+' : '');
+
+    return Material(
+      color: kCardColor,
+      borderRadius: BorderRadius.circular(10),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: isAdult ? const Color(0x33EC4899) : Colors.white10,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                height: imageHeight,
+                width: double.infinity,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ClipRRect(
+                      borderRadius: const BorderRadius.vertical(
+                        top: Radius.circular(10),
+                      ),
+                      child: poster.isNotEmpty
+                          ? Image.network(
+                              poster,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                color: const Color(0xFF1A1A24),
+                                alignment: Alignment.center,
+                                child: const Icon(
+                                  Icons.movie_rounded,
+                                  color: kGray,
+                                  size: 30,
                                 ),
                               ),
                             )
-                          : IconButton(
-                              icon: const Icon(Icons.arrow_forward_rounded,
-                                  color: kNetflixRed),
-                              onPressed: () =>
-                                  runSearch(searchCtrl.text, setModalState),
+                          : Container(
+                              color: const Color(0xFF1A1A24),
+                              alignment: Alignment.center,
+                              child: const Icon(
+                                Icons.movie_rounded,
+                                color: kGray,
+                                size: 30,
+                              ),
                             ),
-                      filled: true,
-                      fillColor: kCardColor,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide.none,
+                    ),
+                    Positioned.fill(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Colors.black.withValues(alpha: 0.12),
+                              Colors.transparent,
+                              Colors.black.withValues(alpha: 0.72),
+                            ],
+                            stops: const [0.0, 0.45, 1.0],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-                if (isLoadingEps)
-                  const Expanded(
-                    child: Center(
-                      child: CircularProgressIndicator(color: kNetflixRed),
-                    ),
-                  )
-                else if (pickedMovie != null && pickedEpisodes.length > 1)
-                  Expanded(
-                    child: GridView.builder(
-                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 4,
-                        mainAxisSpacing: 8,
-                        crossAxisSpacing: 8,
-                        childAspectRatio: 2.1,
+                    Center(
+                      child: Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: Colors.black45,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white30),
+                        ),
+                        child: const Icon(
+                          Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 20,
+                        ),
                       ),
-                      itemCount: pickedEpisodes.length,
-                      itemBuilder: (_, i) {
-                        final ep = pickedEpisodes[i];
-                        return ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: kCardColor,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
+                    ),
+                    if (topLeftLabel.isNotEmpty)
+                      Positioned(
+                        top: 6,
+                        left: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isAdult
+                                ? const Color(0xD9DB2777)
+                                : const Color(0xD9E50914),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            topLeftLabel,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w800,
                             ),
                           ),
-                          onPressed: () {
-                            Navigator.pop(ctx);
-                            _service.emitHostChangeMovie(
-                              roomId: _room.roomId,
-                              newMovieId: pickedMovie!['slug'] as String,
-                              episodeId: ep['slug'],
-                              movieTitle: '${pickedMovie!['name']} - ${ep['name']}',
-                              posterUrl: pickedMovie!['poster_url'] as String,
-                              streamUrl: ep['streamUrl']!,
-                            );
-                          },
+                        ),
+                      ),
+                    if (year.isNotEmpty)
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.68),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
                           child: Text(
-                            ep['name']!,
+                            year,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (duration.isNotEmpty)
+                      Positioned(
+                        right: 6,
+                        bottom: 6,
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 110),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Text(
+                            duration,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: Colors.white, fontSize: 12),
-                          ),
-                        );
-                      },
-                    ),
-                  )
-                else
-                  Expanded(
-                    child: results.isEmpty
-                        ? const Center(
-                            child: Text(
-                              'Không tìm thấy phim phù hợp.',
-                              style: TextStyle(color: kGray),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w700,
                             ),
-                          )
-                        : ListView.separated(
-                            itemCount: results.length,
-                            separatorBuilder: (_, __) =>
-                                const Divider(height: 1, color: Colors.white10),
-                            itemBuilder: (_, i) {
-                              final item = results[i];
-                              final poster = item['poster_url'] as String;
-                              final year = item['year'] as String;
-                              return ListTile(
-                                leading: ClipRRect(
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: poster.isNotEmpty
-                                      ? Image.network(
-                                          poster,
-                                          width: 40,
-                                          height: 54,
-                                          fit: BoxFit.cover,
-                                          errorBuilder: (_, __, ___) =>
-                                              const Icon(Icons.movie, color: kGray),
-                                        )
-                                      : const Icon(Icons.movie, color: kGray),
-                                ),
-                                title: Text(
-                                  item['name'] as String,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 13.5,
-                                  ),
-                                ),
-                                subtitle: year.isNotEmpty
-                                    ? Text(
-                                        year,
-                                        style: const TextStyle(
-                                            color: kGray, fontSize: 11.5),
-                                      )
-                                    : null,
-                                onTap: () => selectMovie(item, ctx, setModalState),
-                              );
-                            },
                           ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          height: 1.2,
+                        ),
+                      ),
+                      if (meta.isNotEmpty)
+                        Text(
+                          meta,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: kGray,
+                            fontSize: 10.5,
+                          ),
+                        ),
+                    ],
                   ),
-              ],
-            ),
+                ),
+              ),
+            ],
           ),
-        );
-        },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMovieSourceChip({
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required VoidCallback onTap,
+    bool isAdultAccent = false,
+  }) {
+    final activeBorder = isAdultAccent ? const Color(0xFFEC4899) : kNetflixRed;
+    final activeBg =
+        isAdultAccent ? const Color(0x33EC4899) : const Color(0x2AE50914);
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: selected ? activeBg : kCardColor,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected ? activeBorder : Colors.white12,
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 16,
+              color: selected ? activeBorder : kGray,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: selected ? Colors.white : kGray,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1398,6 +2184,43 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             child: GestureDetector(
               behavior: HitTestBehavior.translucent,
               onTap: () => _setPortraitUiVisible(!_showPortraitUi),
+            ),
+          ),
+
+        // Ở chế độ embed dọc, giữ nút nhỏ góc phải trên để luôn mở lại thanh Đổi phim / Fullscreen
+        if (!isLandscape && _useEmbedFallback && !_showPortraitUi)
+          Positioned(
+            top: 8,
+            right: 10,
+            child: Opacity(
+              opacity: 0.72,
+              child: GestureDetector(
+                onTap: () => _setPortraitUiVisible(true),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: Colors.white24),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.tune_rounded, color: Colors.white, size: 15),
+                      SizedBox(width: 4),
+                      Text(
+                        'Hiện nút',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
 

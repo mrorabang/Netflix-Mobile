@@ -1,0 +1,309 @@
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+import 'package:netflix_clone/core/watch_party/watch_party_config.dart';
+
+class TopxxMovieItem {
+  final String code;
+  final String title;
+  final String posterUrl;
+  final String quality;
+  final String duration;
+  final String year;
+  final List<String> genres;
+  final String? fallbackStreamUrl;
+
+  const TopxxMovieItem({
+    required this.code,
+    required this.title,
+    required this.posterUrl,
+    this.quality = '',
+    this.duration = '',
+    this.year = '',
+    this.genres = const [],
+    this.fallbackStreamUrl,
+  });
+
+  String get genreText => genres.take(2).join(' • ');
+
+  String get subtitle {
+    final parts = <String>[
+      if (quality.isNotEmpty) quality,
+      if (duration.isNotEmpty) duration,
+    ];
+    if (parts.isNotEmpty) return parts.join(' • ');
+    return year;
+  }
+}
+
+class TopxxMoviePage {
+  final List<TopxxMovieItem> items;
+  final int currentPage;
+  final int lastPage;
+  final bool hasMore;
+
+  const TopxxMoviePage({
+    required this.items,
+    required this.currentPage,
+    required this.lastPage,
+    required this.hasMore,
+  });
+}
+
+/// Client for https://topxx.vip/api/v1 (used exclusively inside PRIVATE Watch Party rooms).
+class TopxxMovieService {
+  static const String baseUrl = 'https://topxx.vip/api/v1';
+  static const String hostOrigin = 'https://topxx.vip';
+
+  final Dio _dio;
+
+  TopxxMovieService({Dio? dio})
+      : _dio = dio ??
+            Dio(
+              BaseOptions(
+                connectTimeout: 10000,
+                receiveTimeout: 10000,
+              ),
+            );
+
+  Future<List<TopxxMovieItem>> fetchMovies(
+    String query, {
+    int page = 1,
+    int perPage = 20,
+  }) async {
+    final result = await fetchMoviesPage(query, page: page, perPage: perPage);
+    return result.items;
+  }
+
+  Future<TopxxMoviePage> fetchMoviesPage(
+    String query, {
+    int page = 1,
+    int perPage = 20,
+  }) async {
+    final trimmed = query.trim();
+    final safePage = page < 1 ? 1 : page;
+    final String url;
+    if (trimmed.isEmpty) {
+      url = '$baseUrl/movies/latest?page=$safePage&per_page=$perPage';
+    } else {
+      final safeQuery =
+          trimmed.length > 100 ? trimmed.substring(0, 100) : trimmed;
+      url =
+          '$baseUrl/movies/search?q=${Uri.encodeQueryComponent(safeQuery)}&locale=vi&page=$safePage&per_page=$perPage';
+    }
+
+    final resp = await _dio.get(url);
+    final body = _asMap(resp.data);
+    final rawItems = body?['data'];
+    if (rawItems is! List) {
+      return TopxxMoviePage(
+        items: const [],
+        currentPage: safePage,
+        lastPage: safePage,
+        hasMore: false,
+      );
+    }
+
+    final items = <TopxxMovieItem>[];
+    for (final raw in rawItems) {
+      if (raw is! Map) continue;
+      final map = Map<String, dynamic>.from(raw);
+      final code = (map['code'] ?? '').toString().trim();
+      if (code.isEmpty) continue;
+
+      final title = _extractTitle(map['trans'], fallback: code);
+      // Prefer landscape thumbnail/backdrop/poster for 16:10 card layout, fallback to poster.
+      final posterUrl = _normalizePosterUrl([
+        map['poster'],
+        map['thumbnail'],
+        map['backdrop'],
+      ]);
+      final quality = (map['quality'] ?? '').toString().trim();
+      final duration = (map['duration'] ?? '').toString().trim();
+      final year = _extractYear(map['publish_at']);
+      final genres = _extractGenres(map['genres']);
+      final fallbackStreamUrl = _extractFirstSourceLink(map['sources']);
+
+      items.add(
+        TopxxMovieItem(
+          code: code,
+          title: title,
+          posterUrl: posterUrl,
+          quality: quality,
+          duration: duration,
+          year: year,
+          genres: genres,
+          fallbackStreamUrl: fallbackStreamUrl,
+        ),
+      );
+    }
+
+    final meta = _asMap(body?['meta']);
+    final currentPage = _asInt(meta?['current_page']) ?? safePage;
+    final lastPage = _asInt(meta?['last_page']) ??
+        (items.length >= perPage ? currentPage + 1 : currentPage);
+    final hasMore = items.isNotEmpty && currentPage < lastPage;
+
+    return TopxxMoviePage(
+      items: items,
+      currentPage: currentPage,
+      lastPage: lastPage,
+      hasMore: hasMore,
+    );
+  }
+
+  /// Fetches `/movies/{code}` to obtain a fresh embed URL, then resolves the
+  /// underlying direct `.mp4`/`.m3u8` stream via WatchPartyServer so Watch Party
+  /// can synchronize second-by-second. Falls back to the embed URL if needed.
+  Future<String?> resolveStreamUrl(
+    String code, {
+    String? fallbackUrl,
+  }) async {
+    String? embedUrl;
+    final cleanCode = code.trim();
+    if (cleanCode.isNotEmpty) {
+      try {
+        final resp = await _dio.get(
+          '$baseUrl/movies/${Uri.encodeComponent(cleanCode)}',
+        );
+        final body = _asMap(resp.data);
+        if (body != null) {
+          final topLevel = _extractFirstSourceLink(body['sources']);
+          if (topLevel != null && topLevel.isNotEmpty) {
+            embedUrl = topLevel;
+          } else {
+            final dataMap = _asMap(body['data']);
+            final nested = _extractFirstSourceLink(dataMap?['sources']);
+            if (nested != null && nested.isNotEmpty) {
+              embedUrl = nested;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    embedUrl ??= fallbackUrl?.trim();
+    if (embedUrl == null || embedUrl.isEmpty) return null;
+
+    try {
+      final serverBase = WatchPartyConfig.serverUrl.replaceFirst(RegExp(r'/+$'), '');
+      final resolveResp = await _dio.get(
+        '$serverBase/api/topxx/resolve-stream',
+        queryParameters: {'url': embedUrl},
+      );
+      final map = _asMap(resolveResp.data);
+      final direct = (map?['streamUrl'] ?? '').toString().trim();
+      if (direct.isNotEmpty) {
+        return direct;
+      }
+    } catch (_) {}
+
+    return embedUrl;
+  }
+
+  static Map<String, dynamic>? _asMap(dynamic raw) {
+    if (raw is Map) {
+      return Map<String, dynamic>.from(raw);
+    }
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static int? _asInt(dynamic raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  static String _extractTitle(dynamic rawTrans, {required String fallback}) {
+    if (rawTrans is List) {
+      String? firstNonEmpty;
+      for (final item in rawTrans) {
+        if (item is! Map) continue;
+        final locale = (item['locale'] ?? '').toString().trim().toLowerCase();
+        final title = (item['title'] ?? '').toString().trim();
+        if (title.isEmpty) continue;
+        if (locale == 'vi') return title;
+        firstNonEmpty ??= title;
+      }
+      if (firstNonEmpty != null && firstNonEmpty.isNotEmpty) {
+        return firstNonEmpty;
+      }
+    }
+    return fallback;
+  }
+
+  static List<String> _extractGenres(dynamic rawGenres) {
+    if (rawGenres is! List) return const [];
+    final out = <String>[];
+    for (final g in rawGenres) {
+      if (g is! Map) continue;
+      final trans = g['trans'];
+      String? name;
+      if (trans is List) {
+        String? firstNonEmpty;
+        for (final t in trans) {
+          if (t is! Map) continue;
+          final locale = (t['locale'] ?? '').toString().trim().toLowerCase();
+          final n = (t['name'] ?? '').toString().trim();
+          if (n.isEmpty) continue;
+          if (locale == 'vi') {
+            name = n;
+            break;
+          }
+          firstNonEmpty ??= n;
+        }
+        name ??= firstNonEmpty;
+      } else {
+        final direct = (g['name'] ?? '').toString().trim();
+        if (direct.isNotEmpty) name = direct;
+      }
+      if (name != null && name.isNotEmpty && !out.contains(name)) {
+        out.add(name);
+      }
+    }
+    return out;
+  }
+
+  static String _normalizePosterUrl(List<dynamic> candidates) {
+    for (final raw in candidates) {
+      final value = (raw ?? '').toString().trim();
+      if (value.isEmpty) continue;
+      if (value.startsWith('http://') || value.startsWith('https://')) {
+        return value;
+      }
+      if (value.startsWith('/')) {
+        return '$hostOrigin$value';
+      }
+      return '$hostOrigin/$value';
+    }
+    return '';
+  }
+
+  static String _extractYear(dynamic publishAt) {
+    final s = (publishAt ?? '').toString().trim();
+    if (s.length >= 4) {
+      final prefix = s.substring(0, 4);
+      if (int.tryParse(prefix) != null) return prefix;
+    }
+    return '';
+  }
+
+  static String? _extractFirstSourceLink(dynamic rawSources) {
+    if (rawSources is! List) return null;
+    for (final item in rawSources) {
+      if (item is! Map) continue;
+      final link = (item['link'] ?? '').toString().trim();
+      if (link.isNotEmpty) return link;
+    }
+    return null;
+  }
+}
