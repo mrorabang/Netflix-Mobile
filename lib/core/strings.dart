@@ -1,1 +1,1 @@
-const kBaseUrl = "https://vsmov.com";
+String kBaseUrl = "https://vsmov.com";

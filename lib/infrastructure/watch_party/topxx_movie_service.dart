@@ -50,10 +50,25 @@ class TopxxMoviePage {
   });
 }
 
-/// Client for https://topxx.vip/api/v1 (used exclusively inside PRIVATE Watch Party rooms).
+/// Client for Private 18+ movie API (defaults to https://topxx.vip/api/v1, dynamically synced via Admin Panel).
 class TopxxMovieService {
-  static const String baseUrl = 'https://topxx.vip/api/v1';
-  static const String hostOrigin = 'https://topxx.vip';
+  static String baseUrl = 'https://topxx.vip/api/v1';
+  static String hostOrigin = 'https://topxx.vip';
+
+  static void setDynamicEndpoint({required String baseUrl, String? hostOrigin}) {
+    final cleanBase = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (cleanBase.isEmpty) return;
+    TopxxMovieService.baseUrl = cleanBase;
+    final cleanOrigin = (hostOrigin ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    if (cleanOrigin.isNotEmpty) {
+      TopxxMovieService.hostOrigin = cleanOrigin;
+    } else {
+      final parsed = Uri.tryParse(cleanBase);
+      if (parsed != null && parsed.hasScheme && parsed.host.isNotEmpty) {
+        TopxxMovieService.hostOrigin = parsed.origin;
+      }
+    }
+  }
 
   final Dio _dio;
 

@@ -4,6 +4,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:netflix_clone/application/downloads/downloads_bloc.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
+import 'package:netflix_clone/core/remote_config/remote_config_service.dart';
 import 'package:netflix_clone/domain/core/di/injectable.dart';
 import 'package:netflix_clone/presentation/splash/screen_splash.dart';
 import 'package:netflix_clone/presentation/widgets/smooth_ui.dart';
@@ -40,6 +41,7 @@ Future<void> main() async {
     ]);
   }
   await configureInjection();
+  RemoteConfigService.bootstrap();
   runApp(const MyApp());
 }
 
