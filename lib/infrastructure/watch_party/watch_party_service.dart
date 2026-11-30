@@ -25,6 +25,7 @@ class WatchPartyService {
   String? _activeRoomId;
   String? _activeRoomPasscode;
   String? _pendingDeepLinkRoomId;
+  final List<Map<String, dynamic>> _earlyVoiceSignals = [];
   Timer? _pingTimer;
   Timer? _keepAliveTimer;
 
@@ -73,6 +74,25 @@ class WatchPartyService {
     final id = _pendingDeepLinkRoomId;
     _pendingDeepLinkRoomId = null;
     return id;
+  }
+
+  List<Map<String, dynamic>> drainEarlyVoiceSignals(String roomId) {
+    final target = roomId.trim().toUpperCase();
+    final matched = <Map<String, dynamic>>[];
+    _earlyVoiceSignals.removeWhere((item) {
+      final itemRoom = (item['roomId'] ?? '').toString().trim().toUpperCase();
+      if (itemRoom.isEmpty || itemRoom == target) {
+        matched.add(item);
+        return true;
+      }
+      return false;
+    });
+    if (matched.isNotEmpty) {
+      debugPrint(
+        '[Voice][Service] Drained ${matched.length} early VOICE_SIGNAL(s) for room $target',
+      );
+    }
+    return matched;
   }
 
   static String? extractRoomIdFromLink(String? rawUrl) {
@@ -342,7 +362,20 @@ class WatchPartyService {
 
     socket.on('VOICE_SIGNAL', (data) {
       if (data is Map) {
-        _voiceSignalController.add(Map<String, dynamic>.from(data));
+        final map = Map<String, dynamic>.from(data);
+        final sigType = (map['signal'] is Map ? map['signal']['type'] : '') ?? '';
+        final fromId = (map['fromUserId'] ?? '').toString();
+        if (!_voiceSignalController.hasListener) {
+          _earlyVoiceSignals.add(map);
+          if (_earlyVoiceSignals.length > 60) {
+            _earlyVoiceSignals.removeAt(0);
+          }
+          debugPrint(
+            '[Voice][Service] Buffered early VOICE_SIGNAL ($sigType) from=$fromId (total=${_earlyVoiceSignals.length})',
+          );
+        } else {
+          _voiceSignalController.add(map);
+        }
       }
     });
 
@@ -478,6 +511,7 @@ class WatchPartyService {
       _activeRoomId = null;
       _activeRoomPasscode = null;
     }
+    _earlyVoiceSignals.clear();
   }
 
   void emitPlayerEvent({

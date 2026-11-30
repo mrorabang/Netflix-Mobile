@@ -218,10 +218,32 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       final data = jsonDecode(raw) as Map<String, dynamic>;
       final type = (data['type'] ?? '').toString();
 
+      if (type == 'voice_log') {
+        debugPrint('[Voice][WebView] ${data['message']}');
+        return;
+      }
+      if (type == 'voice_ready') {
+        debugPrint(
+          '[Voice][Mobile] wpVoice bridge ready (pending=${_pendingVoiceSignals.length}, muted=$_isMuted)',
+        );
+        _isVoiceBridgeReady = true;
+        _syncVoicePeersToWebView();
+        if (!_isMuted && !_isForceMuted) {
+          _webController?.runJavaScript(
+            'if (window.wpVoice) window.wpVoice.setMuted(false);',
+          );
+        }
+        _flushPendingVoiceSignals();
+        return;
+      }
       if (type == 'voice_signal') {
         final targetId = (data['targetUserId'] ?? '').toString();
         final signal = data['signal'];
         if (targetId.isNotEmpty && signal is Map) {
+          final sigType = (signal['type'] ?? '').toString();
+          if (sigType != 'candidate') {
+            debugPrint('[Voice][Mobile] emit $sigType -> $targetId');
+          }
           _service.emitVoiceSignal(
             roomId: _room.roomId,
             targetUserId: targetId,
@@ -333,6 +355,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _lastSyncedPlaying = room.isPlaying;
     _lastHardSeekAt = DateTime.now();
 
+    _pendingVoiceSignals.clear();
     setState(() {
       _isVoiceBridgeReady = false;
       _isVideoReady = false;
@@ -354,23 +377,38 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     }
 
     List<dynamic>? iceServers;
-    try {
-      final iceDio = Dio(
-        BaseOptions(
-          connectTimeout: 4000,
-          receiveTimeout: 4000,
-        ),
-      );
-      final iceResp =
-          await iceDio.get('${WatchPartyConfig.serverUrl}/api/ice-servers');
-      if (iceResp.statusCode == 200 && iceResp.data is Map) {
-        final raw = iceResp.data['iceServers'];
-        if (raw is List && raw.isNotEmpty) {
-          iceServers = raw;
+    final iceDio = Dio(
+      BaseOptions(
+        connectTimeout: 10000,
+        receiveTimeout: 10000,
+      ),
+    );
+    for (int attempt = 1; attempt <= 2; attempt++) {
+      try {
+        final iceResp =
+            await iceDio.get('${WatchPartyConfig.serverUrl}/api/ice-servers');
+        if (iceResp.statusCode == 200 && iceResp.data is Map) {
+          final raw = iceResp.data['iceServers'];
+          final src = iceResp.data['source'];
+          if (raw is List && raw.isNotEmpty) {
+            iceServers = raw;
+            debugPrint(
+              '[Voice][Mobile] Loaded ICE servers source=$src count=${raw.length} (attempt $attempt)',
+            );
+            break;
+          }
+        }
+      } catch (e) {
+        debugPrint(
+          '[Voice][Mobile] /api/ice-servers attempt $attempt failed: $e',
+        );
+        if (attempt < 2) {
+          await Future.delayed(const Duration(milliseconds: 600));
         }
       }
-    } catch (_) {
-      // Fallback về STUN mặc định trong buildWatchPartyHlsHtml
+    }
+    if (iceServers == null) {
+      debugPrint('[Voice][Mobile] Falling back to STUN-only ICE servers');
     }
 
     final html = buildWatchPartyHlsHtml(
@@ -405,12 +443,22 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   }
 
   void _bindSocketStreams() {
+    // Hứng lại các VOICE_SIGNAL đến sớm trong lúc chuyển trang từ Lobby -> Room
+    final earlySignals = _service.drainEarlyVoiceSignals(_room.roomId);
+    if (earlySignals.isNotEmpty) {
+      _pendingVoiceSignals.addAll(earlySignals);
+      if (_isVoiceBridgeReady) {
+        _flushPendingVoiceSignals();
+      }
+    }
+
     _subs.add(_service.roomStateStream.listen((room) {
       if (!mounted || room.roomId != _room.roomId) return;
       setState(() {
         _room = room;
         _syncLocalForceMuteFromRoom();
       });
+      _syncVoicePeersToWebView();
     }));
 
     _subs.add(_service.syncPlayerStream.listen((ev) async {
@@ -520,7 +568,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
         _room = _room.copyWith(members: updated);
         if (ev.userId == _myUserId) {
           _isForceMuted = ev.isForceMuted;
-          if (_isForceMuted) _isMuted = true;
+          if (_isForceMuted) {
+            _isMuted = true;
+            _webController?.runJavaScript(
+              'if (window.wpVoice) window.wpVoice.setMuted(true);',
+            );
+          }
         }
       });
     }));
@@ -562,7 +615,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           );
           if (ev.targetUserId == _myUserId) {
             _isForceMuted = forceMute;
-            if (forceMute) _isMuted = true;
+            if (forceMute) {
+              _isMuted = true;
+              _webController?.runJavaScript(
+                'if (window.wpVoice) window.wpVoice.setMuted(true);',
+              );
+            }
           }
         });
       }

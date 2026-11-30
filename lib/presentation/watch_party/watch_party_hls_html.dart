@@ -265,16 +265,7 @@ String buildWatchPartyHlsHtml({
         }).then(function(stream) {
           localStream = stream;
           stream.getAudioTracks().forEach(function(t) { t.enabled = !voiceMuted; });
-          Object.keys(peers).forEach(function(pid) {
-            var pc = peers[pid];
-            if (!pc) return;
-            var senders = pc.getSenders();
-            stream.getAudioTracks().forEach(function(track) {
-              if (!senders.some(function(s) { return s.track && s.track.id === track.id; })) {
-                pc.addTrack(track, stream);
-              }
-            });
-          });
+          voiceLog('getUserMedia ok tracks=' + stream.getAudioTracks().length + ' muted=' + voiceMuted);
           try {
             var AC = window.AudioContext || window.webkitAudioContext;
             if (AC && !audioCtx) {
@@ -314,19 +305,49 @@ String buildWatchPartyHlsHtml({
       }
 
       var iceRestartTimers = {};
+      var iceRestartInFlight = {};
+      var makingOffer = {};
+      var peerQueues = {};
 
-      function triggerIceRestart(targetId, pc) {
+      function voiceLog(msg) {
+        post('voice_log', { message: msg });
+      }
+
+      function enqueuePeerOp(targetId, fn) {
+        var prev = peerQueues[targetId] || Promise.resolve();
+        var next = prev.then(fn, fn).catch(function(err) {
+          voiceLog('peerOp error peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
+        });
+        peerQueues[targetId] = next;
+        return next;
+      }
+
+      function triggerIceRestart(targetId, pc, forceResponder) {
         if (!pc || peers[targetId] !== pc) return;
-        if (pc.signalingState !== 'stable') return;
-        if (myUserId >= targetId) return; // Chỉ phía initiator restart tránh đụng độ offer
-        pc.createOffer({ iceRestart: true, offerToReceiveAudio: true }).then(function(offer) {
-          return pc.setLocalDescription(offer).then(function() {
-            post('voice_signal', {
-              targetUserId: targetId,
-              signal: { type: 'offer', sdp: pc.localDescription }
+        if (iceRestartInFlight[targetId]) return;
+        if (!forceResponder && myUserId >= targetId) return; // Initiator restart trước; responder fallback sau 5s
+        iceRestartInFlight[targetId] = true;
+        enqueuePeerOp(targetId, function() {
+          if (!pc || peers[targetId] !== pc || pc.signalingState !== 'stable') {
+            iceRestartInFlight[targetId] = false;
+            return;
+          }
+          makingOffer[targetId] = true;
+          voiceLog('ICE restart offer -> ' + targetId + ' (ice=' + pc.iceConnectionState + ', conn=' + pc.connectionState + ')');
+          return pc.createOffer({ iceRestart: true, offerToReceiveAudio: true }).then(function(offer) {
+            return pc.setLocalDescription(offer).then(function() {
+              post('voice_signal', {
+                targetUserId: targetId,
+                signal: { type: 'offer', sdp: pc.localDescription }
+              });
             });
+          }).catch(function(err) {
+            voiceLog('ICE restart failed peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
+          }).then(function() {
+            makingOffer[targetId] = false;
+            setTimeout(function() { iceRestartInFlight[targetId] = false; }, 3500);
           });
-        }).catch(function() {});
+        });
       }
 
       // Đảm bảo thẻ <audio> remote không bị Android WebView tự pause khi video buffer
@@ -341,6 +362,7 @@ String buildWatchPartyHlsHtml({
 
       function getOrCreatePeer(targetId) {
         if (peers[targetId]) return peers[targetId];
+        voiceLog('create RTCPeerConnection peer=' + targetId + ' iceServers=' + (RTC_CFG.iceServers ? RTC_CFG.iceServers.length : 0));
         var pc = new RTCPeerConnection(RTC_CFG);
         if (localStream) {
           localStream.getTracks().forEach(function(t) { pc.addTrack(t, localStream); });
@@ -355,6 +377,7 @@ String buildWatchPartyHlsHtml({
         };
         pc.ontrack = function(ev) {
           var rs = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+          voiceLog('ontrack received from=' + targetId + ' kind=' + (ev.track ? ev.track.kind : 'unknown'));
           var el = remoteAudios[targetId];
           if (!el) {
             el = document.createElement('audio');
@@ -364,38 +387,46 @@ String buildWatchPartyHlsHtml({
             remoteAudios[targetId] = el;
           }
           el.srcObject = rs;
-          el.play().catch(function() {});
+          el.play().catch(function(err) {
+            voiceLog('remote audio play blocked peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
+          });
         };
         pc.oniceconnectionstatechange = function() {
+          voiceLog('iceState peer=' + targetId + ' -> ' + pc.iceConnectionState);
           if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
             if (iceRestartTimers[targetId]) {
               clearTimeout(iceRestartTimers[targetId]);
               delete iceRestartTimers[targetId];
             }
+            iceRestartInFlight[targetId] = false;
             var el = remoteAudios[targetId];
             if (el && el.paused) el.play().catch(function() {});
           } else if (pc.iceConnectionState === 'disconnected') {
             if (!iceRestartTimers[targetId]) {
+              var delay = myUserId < targetId ? 2500 : 5500;
               iceRestartTimers[targetId] = setTimeout(function() {
                 delete iceRestartTimers[targetId];
                 if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
-                  triggerIceRestart(targetId, pc);
+                  triggerIceRestart(targetId, pc, myUserId >= targetId);
                 }
-              }, 2500);
+              }, delay);
             }
           } else if (pc.iceConnectionState === 'failed') {
-            triggerIceRestart(targetId, pc);
+            triggerIceRestart(targetId, pc, myUserId >= targetId);
           }
         };
         pc.onconnectionstatechange = function() {
+          voiceLog('connState peer=' + targetId + ' -> ' + pc.connectionState);
           if (pc.connectionState === 'closed') {
             if (iceRestartTimers[targetId]) {
               clearTimeout(iceRestartTimers[targetId]);
               delete iceRestartTimers[targetId];
             }
+            delete iceRestartInFlight[targetId];
+            delete makingOffer[targetId];
             delete peers[targetId];
           } else if (pc.connectionState === 'failed') {
-            triggerIceRestart(targetId, pc);
+            triggerIceRestart(targetId, pc, myUserId >= targetId);
           }
         };
         peers[targetId] = pc;
@@ -403,15 +434,27 @@ String buildWatchPartyHlsHtml({
       }
 
       function createOfferFor(targetId) {
-        var pc = getOrCreatePeer(targetId);
-        pc.createOffer({ offerToReceiveAudio: true }).then(function(offer) {
-          return pc.setLocalDescription(offer).then(function() {
-            post('voice_signal', {
-              targetUserId: targetId,
-              signal: { type: 'offer', sdp: pc.localDescription }
+        enqueuePeerOp(targetId, function() {
+          var pc = getOrCreatePeer(targetId);
+          if (pc.signalingState !== 'stable') {
+            voiceLog('skip createOffer peer=' + targetId + ' state=' + pc.signalingState);
+            return;
+          }
+          makingOffer[targetId] = true;
+          voiceLog('createOffer -> ' + targetId + ' senders=' + pc.getSenders().length);
+          return pc.createOffer({ offerToReceiveAudio: true }).then(function(offer) {
+            return pc.setLocalDescription(offer).then(function() {
+              post('voice_signal', {
+                targetUserId: targetId,
+                signal: { type: 'offer', sdp: pc.localDescription }
+              });
             });
+          }).catch(function(err) {
+            voiceLog('createOffer error peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
+          }).then(function() {
+            makingOffer[targetId] = false;
           });
-        }).catch(function() {});
+        });
       }
 
       function flushCandidates(peerId, pc) {
@@ -482,49 +525,75 @@ String buildWatchPartyHlsHtml({
         },
         handleSignal: function(fromId, signal) {
           if (!fromId || !signal) return;
-          var pc = getOrCreatePeer(fromId);
-          if (signal.type === 'offer' && signal.sdp) {
-            var prep = Promise.resolve();
-            if (pc.signalingState !== 'stable') {
-              var isPolite = myUserId > fromId;
-              if (!isPolite) return; // Tránh glare khi cả 2 gửi offer cùng lúc
-              prep = pc.setLocalDescription({ type: 'rollback' }).catch(function() {});
-            }
-            prep.then(function() {
-              return pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-            }).then(function() {
-              if (localStream) {
-                var senders = pc.getSenders();
-                localStream.getAudioTracks().forEach(function(track) {
-                  if (!senders.some(function(s) { return s.track && s.track.id === track.id; })) {
-                    pc.addTrack(track, localStream);
-                  }
-                });
+          if (signal.type === 'candidate' && signal.candidate) {
+            enqueuePeerOp(fromId, function() {
+              var pc = getOrCreatePeer(fromId);
+              if (pc.remoteDescription && pc.remoteDescription.type) {
+                return pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(function() {});
+              } else {
+                pendingCandidates[fromId] = pendingCandidates[fromId] || [];
+                pendingCandidates[fromId].push(signal.candidate);
               }
-              flushCandidates(fromId, pc);
-              return pc.createAnswer();
-            }).then(function(ans) {
-              return pc.setLocalDescription(ans).then(function() {
-                post('voice_signal', {
-                  targetUserId: fromId,
-                  signal: { type: 'answer', sdp: pc.localDescription }
+            });
+            return;
+          }
+          enqueuePeerOp(fromId, function() {
+            var pc = getOrCreatePeer(fromId);
+            if (signal.type === 'offer' && signal.sdp) {
+              var offerCollision = makingOffer[fromId] || pc.signalingState !== 'stable';
+              var isPolite = myUserId > fromId;
+              voiceLog('recv OFFER from=' + fromId + ' state=' + pc.signalingState + ' collision=' + offerCollision + ' polite=' + isPolite);
+              if (offerCollision && !isPolite) {
+                voiceLog('ignore colliding OFFER from=' + fromId);
+                return;
+              }
+              var prep = offerCollision
+                ? pc.setLocalDescription({ type: 'rollback' }).catch(function() {})
+                : Promise.resolve();
+              return prep.then(function() {
+                return pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+              }).then(function() {
+                if (localStream) {
+                  var senders = pc.getSenders();
+                  localStream.getAudioTracks().forEach(function(track) {
+                    if (!senders.some(function(s) { return s.track && s.track.id === track.id; })) {
+                      pc.addTrack(track, localStream);
+                    }
+                  });
+                }
+                flushCandidates(fromId, pc);
+                return pc.createAnswer();
+              }).then(function(ans) {
+                return pc.setLocalDescription(ans).then(function() {
+                  voiceLog('send ANSWER -> ' + fromId);
+                  post('voice_signal', {
+                    targetUserId: fromId,
+                    signal: { type: 'answer', sdp: pc.localDescription }
+                  });
                 });
               });
-            }).catch(function() {});
-          } else if (signal.type === 'answer' && signal.sdp) {
-            pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)).then(function() {
-              flushCandidates(fromId, pc);
-            }).catch(function() {});
-          } else if (signal.type === 'candidate' && signal.candidate) {
-            if (pc.remoteDescription && pc.remoteDescription.type) {
-              pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(function() {});
-            } else {
-              pendingCandidates[fromId] = pendingCandidates[fromId] || [];
-              pendingCandidates[fromId].push(signal.candidate);
+            } else if (signal.type === 'answer' && signal.sdp) {
+              voiceLog('recv ANSWER from=' + fromId + ' state=' + pc.signalingState);
+              if (pc.signalingState !== 'have-local-offer') {
+                voiceLog('ignore stale ANSWER from=' + fromId + ' state=' + pc.signalingState);
+                return;
+              }
+              return pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)).then(function() {
+                flushCandidates(fromId, pc);
+              });
             }
-          }
+          });
         },
         disconnectPeer: function(pid) {
+          voiceLog('disconnectPeer peer=' + pid);
+          if (iceRestartTimers[pid]) {
+            clearTimeout(iceRestartTimers[pid]);
+            delete iceRestartTimers[pid];
+          }
+          delete iceRestartInFlight[pid];
+          delete makingOffer[pid];
+          delete pendingCandidates[pid];
+          delete peerQueues[pid];
           if (peers[pid]) {
             try { peers[pid].close(); } catch (e) {}
             delete peers[pid];
@@ -535,6 +604,10 @@ String buildWatchPartyHlsHtml({
           }
         }
       };
+
+      // Báo Flutter ngay khi bridge WebRTC sẵn sàng (không phụ thuộc vào HLS video ready)
+      voiceLog('wpVoice bridge initialized');
+      post('voice_ready');
     })();
   </script>
 </body>
