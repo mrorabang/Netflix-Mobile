@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:netflix_clone/core/watch_party/watch_party_config.dart';
 import 'package:netflix_clone/domain/watch_party/models/watch_party_models.dart';
+import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
 /// Singleton Socket.IO & REST client for Watch Party.
@@ -143,20 +144,37 @@ class WatchPartyService {
   Stream<String> get voicePeerDisconnectStream =>
       _voicePeerDisconnectController.stream;
 
-  /// Returns a stable userId for this app session.
+  /// Returns a stable userId persisted for this device.
   String getOrCreateUserId() {
     if (_userId != null && _userId!.isNotEmpty) return _userId!;
-    final rand = Random.secure();
-    final suffix = List.generate(
-      8,
-      (_) => rand.nextInt(36).toRadixString(36),
-    ).join();
-    _userId = 'mob_$suffix';
-    _username ??= 'Khán giả ${suffix.substring(0, 4).toUpperCase()}';
+    if (LocalUserStore.instance.isInitialized) {
+      _userId = LocalUserStore.instance.getOrCreateDeviceUserId();
+    } else {
+      final rand = Random.secure();
+      final suffix = List.generate(
+        8,
+        (_) => rand.nextInt(36).toRadixString(36),
+      ).join();
+      _userId = 'mob_$suffix';
+    }
+    final savedName = LocalUserStore.instance.displayName;
+    if (savedName != null && savedName.isNotEmpty) {
+      _username = savedName;
+    } else {
+      final short = _userId!.length >= 8
+          ? _userId!.substring(4, 8).toUpperCase()
+          : _userId!.toUpperCase();
+      _username ??= 'Khán giả $short';
+    }
     return _userId!;
   }
 
   String get username {
+    final savedName = LocalUserStore.instance.displayName;
+    if (savedName != null && savedName.isNotEmpty) {
+      _username = savedName;
+      return savedName;
+    }
     getOrCreateUserId();
     return _username ?? 'Khán giả';
   }
@@ -165,6 +183,9 @@ class WatchPartyService {
     final trimmed = value.trim();
     if (trimmed.isNotEmpty) {
       _username = trimmed;
+      if (LocalUserStore.instance.isInitialized) {
+        LocalUserStore.instance.setDisplayName(trimmed);
+      }
     }
   }
 
@@ -205,6 +226,7 @@ class WatchPartyService {
         socket.emit('JOIN_ROOM', {
           'userId': getOrCreateUserId(),
           'username': username,
+          'platform': defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android',
           'roomId': _activeRoomId,
           if (_activeRoomPasscode != null && _activeRoomPasscode!.isNotEmpty)
             'passcode': _activeRoomPasscode,
@@ -473,6 +495,7 @@ class WatchPartyService {
     _socket?.emit('CREATE_ROOM', {
       'userId': getOrCreateUserId(),
       'username': username,
+      'platform': defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android',
       'movieId': movieId,
       if (episodeId != null) 'episodeId': episodeId,
       'movieTitle': movieTitle,
@@ -497,6 +520,7 @@ class WatchPartyService {
     _socket?.emit('JOIN_ROOM', {
       'userId': getOrCreateUserId(),
       'username': username,
+      'platform': defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android',
       'roomId': roomId,
       if (passcode != null && passcode.isNotEmpty) 'passcode': passcode,
     });

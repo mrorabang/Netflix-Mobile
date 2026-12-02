@@ -10,13 +10,19 @@
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
 import 'package:netflix_clone/presentation/category/screen_category_movies.dart';
 import 'package:netflix_clone/presentation/main_page/widgets/bottom_nav.dart';
 import 'package:netflix_clone/presentation/widgets/smooth_ui.dart';
 
 class TvSideNavigationRail extends StatefulWidget {
-  const TvSideNavigationRail({super.key});
+  final VoidCallback? onMoveRight;
+
+  const TvSideNavigationRail({
+    super.key,
+    this.onMoveRight,
+  });
 
   @override
   State<TvSideNavigationRail> createState() => _TvSideNavigationRailState();
@@ -27,11 +33,29 @@ class _TvSideNavigationRailState extends State<TvSideNavigationRail> {
 
   @override
   Widget build(BuildContext context) {
-    return FocusScope(
+    return Focus(
+      skipTraversal: true,
+      canRequestFocus: false,
       onFocusChange: (hasFocus) {
-        setState(() => _railHasFocus = hasFocus);
+        if (_railHasFocus != hasFocus) {
+          setState(() => _railHasFocus = hasFocus);
+        }
       },
-      child: AnimatedContainer(
+      onKeyEvent: (node, event) {
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.arrowRight) {
+          final moved = FocusScope.of(context)
+              .focusInDirection(TraversalDirection.right);
+          if (!moved) {
+            widget.onMoveRight?.call();
+          }
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: FocusTraversalGroup(
+        policy: WidgetOrderTraversalPolicy(),
+        child: AnimatedContainer(
         duration: const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic,
         width: _railHasFocus ? 196 : 74,
@@ -183,6 +207,14 @@ class _TvSideNavigationRailState extends State<TvSideNavigationRail> {
                             isSelected: currentIndex == 3,
                             onTap: () => indexChangeNotifier.value = 3,
                           ),
+                          const SizedBox(height: 6),
+                          _TvRailItem(
+                            icon: Icons.favorite_rounded,
+                            label: "Yêu thích",
+                            expanded: _railHasFocus,
+                            isSelected: currentIndex == 4,
+                            onTap: () => indexChangeNotifier.value = 4,
+                          ),
                         ],
                       ),
                     ),
@@ -192,6 +224,7 @@ class _TvSideNavigationRailState extends State<TvSideNavigationRail> {
             },
           ),
         ),
+      ),
       ),
     );
   }

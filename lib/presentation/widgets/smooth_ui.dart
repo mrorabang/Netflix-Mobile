@@ -18,6 +18,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:netflix_clone/core/constants.dart';
+import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
 
 /// Nhận diện thiết bị Android TV thực thụ (qua `UiModeManager` / `FEATURE_LEANBACK`)
 /// hoặc màn hình lớn ngang (TV / Monitor >= 900dp) để tự động chuyển sang giao diện 10-foot TV 4K.
@@ -81,7 +82,18 @@ class MyListStore {
   static bool isReminded(String? id) =>
       id != null && id.isNotEmpty && reminderIds.value.contains(id);
 
-  static bool toggleSaved(BuildContext context, String? id, {String? title}) {
+  static void syncFromLocalStore() {
+    savedIds.value = LocalUserStore.instance.favoriteIds;
+  }
+
+  static bool toggleSaved(
+    BuildContext context,
+    String? id, {
+    String? title,
+    String? posterUrl,
+    String? year,
+    String? status,
+  }) {
     if (id == null || id.isEmpty) return false;
     HapticFeedback.lightImpact();
     final next = Set<String>.from(savedIds.value);
@@ -93,12 +105,20 @@ class MyListStore {
     }
     savedIds.value = next;
 
+    LocalUserStore.instance.toggleFavorite(
+      movieId: id,
+      title: (title != null && title.trim().isNotEmpty) ? title.trim() : 'Phim',
+      posterUrl: posterUrl ?? '',
+      year: year,
+      status: status,
+    );
+
     _showToast(
       context,
       added
-          ? 'Đã thêm ${title != null ? '"$title" ' : ''}vào Danh sách của tôi'
-          : 'Đã xóa khỏi Danh sách của tôi',
-      icon: added ? Icons.check_circle_rounded : Icons.remove_circle_outline,
+          ? 'Đã thêm ${title != null ? '"$title" ' : ''}vào Yêu thích'
+          : 'Đã xóa khỏi Yêu thích',
+      icon: added ? Icons.favorite_rounded : Icons.favorite_border_rounded,
     );
     return added;
   }
@@ -231,8 +251,11 @@ class _ScaleTapState extends State<ScaleTap> {
     final targetScale =
         _isPressed ? widget.pressedScale : (_isFocused ? 1.05 : 1.0);
 
+    final shouldShowFocusRing = widget.showFocusRing ||
+        (TvMode.isTv(context) && widget.onFocusChanged == null);
+
     Widget content = widget.child;
-    if (widget.showFocusRing) {
+    if (shouldShowFocusRing) {
       content = AnimatedContainer(
         duration: const Duration(milliseconds: 150),
         decoration: BoxDecoration(
@@ -257,6 +280,8 @@ class _ScaleTapState extends State<ScaleTap> {
 
     return Focus(
       autofocus: widget.autofocus,
+      canRequestFocus: widget.onTap != null,
+      skipTraversal: widget.onTap == null,
       onFocusChange: _handleFocusChange,
       onKeyEvent: (node, event) {
         if (event is KeyDownEvent &&

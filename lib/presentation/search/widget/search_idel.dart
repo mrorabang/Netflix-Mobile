@@ -4,16 +4,19 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:netflix_clone/application/search/search_bloc.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
 import 'package:netflix_clone/core/constants.dart';
+import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
 import 'package:netflix_clone/presentation/decriptions/Screen_decription.dart';
 import 'package:netflix_clone/presentation/search/widget/search_title.dart';
 import 'package:netflix_clone/presentation/widgets/smooth_ui.dart';
 
 class SearchIdelWidget extends StatelessWidget {
   final double bottomPadding;
+  final ValueChanged<String>? onSelectHistoryQuery;
 
   const SearchIdelWidget({
     Key? key,
     this.bottomPadding = 20,
+    this.onSelectHistoryQuery,
   }) : super(key: key);
 
   @override
@@ -21,6 +24,113 @@ class SearchIdelWidget extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        ValueListenableBuilder<List<String>>(
+          valueListenable: LocalUserStore.instance.searchHistoryNotifier,
+          builder: (context, history, _) {
+            if (history.isEmpty) return const SizedBox.shrink();
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: SearchTitleText(title: "Tìm kiếm gần đây"),
+                    ),
+                    ScaleTap(
+                      showFocusRing: true,
+                      focusBorderRadius: 12,
+                      onTap: () => LocalUserStore.instance.clearSearchHistory(),
+                      child: const Padding(
+                        padding:
+                            EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        child: Text(
+                          "Xóa tất cả",
+                          style: TextStyle(
+                            color: kNetflixRed,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: history.map((kw) {
+                    return Container(
+                      decoration: BoxDecoration(
+                        color: kSurfaceColor,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: const Color(0x26FFFFFF),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ScaleTap(
+                            pressedScale: 0.95,
+                            showFocusRing: true,
+                            focusBorderRadius: 18,
+                            onTap: () => onSelectHistoryQuery?.call(kw),
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(11, 6, 6, 6),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.history_rounded,
+                                    size: 14,
+                                    color: kGray,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  ConstrainedBox(
+                                    constraints:
+                                        const BoxConstraints(maxWidth: 180),
+                                    child: Text(
+                                      kw,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          ScaleTap(
+                            pressedScale: 0.88,
+                            showFocusRing: true,
+                            focusBorderRadius: 14,
+                            onTap: () =>
+                                LocalUserStore.instance.removeSearchQuery(kw),
+                            child: const Padding(
+                              padding: EdgeInsets.fromLTRB(2, 6, 9, 6),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 14,
+                                color: Color(0xFF9A9AAA),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 16),
+              ],
+            );
+          },
+        ),
         const SearchTitleText(
           title: "Tìm Kiếm Hàng Đầu",
         ),

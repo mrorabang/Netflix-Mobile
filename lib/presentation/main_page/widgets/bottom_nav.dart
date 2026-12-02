@@ -39,6 +39,11 @@ const List<_NavItemSpec> _navItems = [
     activeIcon: Icons.groups_rounded,
     label: 'Party',
   ),
+  _NavItemSpec(
+    icon: Icons.favorite_border_rounded,
+    activeIcon: Icons.favorite_rounded,
+    label: 'Yêu thích',
+  ),
 ];
 
 class BottomNaviagtionWidget extends StatelessWidget {

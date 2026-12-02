@@ -107,6 +107,14 @@ class ScreenNewAndHot extends StatelessWidget {
                     unselectedLabelColor: const Color(0xFFD0D0DC),
                     indicatorSize: TabBarIndicatorSize.tab,
                     splashFactory: NoSplash.splashFactory,
+                    overlayColor: WidgetStateProperty.resolveWith<Color?>(
+                      (states) {
+                        if (states.contains(WidgetState.focused)) {
+                          return const Color(0x4DE50914);
+                        }
+                        return Colors.transparent;
+                      },
+                    ),
                     indicator: BoxDecoration(
                       color: Colors.white,
                       borderRadius: BorderRadius.circular(22),

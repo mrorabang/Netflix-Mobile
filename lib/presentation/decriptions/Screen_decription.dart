@@ -217,6 +217,11 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
                                     ScreenWatch(
                                       url: ep.linkEmbed,
                                       title: "${state.title} - ${ep.name}",
+                                      movieId: widget.id,
+                                      movieTitle: state.title,
+                                      posterUrl: imageUrl,
+                                      episodeSlug: ep.name,
+                                      episodeName: ep.name,
                                     ),
                                   ),
                                 );
@@ -279,18 +284,31 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
                                   context,
                                   widget.id,
                                   title: state.title,
+                                  posterUrl: imageUrl,
+                                  status: state.status,
                                 ),
                               );
                             },
                           ),
-                          _buildActionIcon(
-                            icon: Icons.thumb_up_alt_outlined,
-                            label: "Yêu thích",
-                            onTap: () => MyListStore.toggleSaved(
-                              context,
-                              widget.id,
-                              title: state.title,
-                            ),
+                          ValueListenableBuilder<Set<String>>(
+                            valueListenable: MyListStore.savedIds,
+                            builder: (context, savedSet, _) {
+                              final saved = savedSet.contains(widget.id);
+                              return _buildActionIcon(
+                                icon: saved
+                                    ? Icons.favorite_rounded
+                                    : Icons.favorite_border_rounded,
+                                label: "Yêu thích",
+                                isActive: saved,
+                                onTap: () => MyListStore.toggleSaved(
+                                  context,
+                                  widget.id,
+                                  title: state.title,
+                                  posterUrl: imageUrl,
+                                  status: state.status,
+                                ),
+                              );
+                            },
                           ),
                           _buildActionIcon(
                             icon: Icons.share_outlined,
@@ -326,7 +344,7 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
                     ),
 
                     if (hasEpisodes && state.episodeList.length > 1)
-                      _buildEpisodeSection(context, state),
+                      _buildEpisodeSection(context, state, imageUrl),
 
                     const SizedBox(height: 40),
                   ],
@@ -339,7 +357,11 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
     );
   }
 
-  Widget _buildEpisodeSection(BuildContext context, DescriptionState state) {
+  Widget _buildEpisodeSection(
+    BuildContext context,
+    DescriptionState state,
+    String imageUrl,
+  ) {
     final total = state.episodeList.length;
     final chunkCount = (total / _episodesPerChunk).ceil();
     final safeChunk = _selectedChunk.clamp(0, chunkCount - 1);
@@ -442,6 +464,11 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
                       ScreenWatch(
                         url: ep.linkEmbed,
                         title: "${state.title} - ${ep.name}",
+                        movieId: widget.id,
+                        movieTitle: state.title,
+                        posterUrl: imageUrl,
+                        episodeSlug: ep.name,
+                        episodeName: ep.name,
                       ),
                     ),
                   );
@@ -599,14 +626,14 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
     return ListView(
       padding: EdgeInsets.zero,
       physics: const NeverScrollableScrollPhysics(),
-      children: [
-        const ShimmerBox(height: 410, borderRadius: 0),
-        const SizedBox(height: 18),
+      children: const [
+        ShimmerBox(height: 410, borderRadius: 0),
+        SizedBox(height: 18),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18),
+          padding: EdgeInsets.symmetric(horizontal: 18),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: const [
+            children: [
               Row(
                 children: [
                   ShimmerBox(width: 90, height: 24, borderRadius: 6),
@@ -940,6 +967,11 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
                                                 url: ep.linkEmbed,
                                                 title:
                                                     "${state.title} - ${ep.name}",
+                                                movieId: widget.id,
+                                                movieTitle: state.title,
+                                                posterUrl: leftPosterUrl,
+                                                episodeSlug: ep.name,
+                                                episodeName: ep.name,
                                               ),
                                             ),
                                           );
@@ -996,6 +1028,8 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
                                               context,
                                               widget.id,
                                               title: state.title,
+                                              posterUrl: leftPosterUrl,
+                                              status: state.status,
                                             ),
                                             child: Container(
                                               padding:
@@ -1117,6 +1151,11 @@ class _ScreenDescriptionState extends State<ScreenDescription> {
                                                   url: ep.linkEmbed,
                                                   title:
                                                       "${state.title} - ${ep.name}",
+                                                  movieId: widget.id,
+                                                  movieTitle: state.title,
+                                                  posterUrl: leftPosterUrl,
+                                                  episodeSlug: ep.name,
+                                                  episodeName: ep.name,
                                                 ),
                                               ),
                                             );

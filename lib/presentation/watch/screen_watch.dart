@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
+import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
 import 'package:netflix_clone/presentation/widgets/smooth_ui.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
@@ -10,18 +12,30 @@ import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 class ScreenWatch extends StatefulWidget {
   final String url;
   final String title;
+  final String? movieId;
+  final String? movieTitle;
+  final String? posterUrl;
+  final String? episodeSlug;
+  final String? episodeName;
+  final double? initialPositionSec;
 
   const ScreenWatch({
     Key? key,
     required this.url,
     required this.title,
+    this.movieId,
+    this.movieTitle,
+    this.posterUrl,
+    this.episodeSlug,
+    this.episodeName,
+    this.initialPositionSec,
   }) : super(key: key);
 
   @override
   State<ScreenWatch> createState() => _ScreenWatchState();
 }
 
-class _ScreenWatchState extends State<ScreenWatch> {
+class _ScreenWatchState extends State<ScreenWatch> with WidgetsBindingObserver {
   late final WebViewController _controller;
   bool _isLoading = true;
   bool _showControls = true;
@@ -29,11 +43,17 @@ class _ScreenWatchState extends State<ScreenWatch> {
   IconData? _osdActionIcon;
   Timer? _hideTimer;
   Timer? _osdTimer;
+  Timer? _progressTimer;
+  double _lastCurrentSec = 0.0;
+  double _lastDurationSec = 0.0;
+  double _resumeTargetSec = 0.0;
   final FocusNode _focusNode = FocusNode();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _resolveInitialResumePosition();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     if (TvMode.isNativeAndroidTv) {
       SystemChrome.setPreferredOrientations(const [
@@ -78,6 +98,10 @@ class _ScreenWatchState extends State<ScreenWatch> {
     controller
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(Colors.black)
+      ..addJavaScriptChannel(
+        'WatchProgressBridge',
+        onMessageReceived: _handleProgressMessage,
+      )
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (String url) {
@@ -96,10 +120,90 @@ class _ScreenWatchState extends State<ScreenWatch> {
       ..loadRequest(Uri.parse(playUrl));
 
     _controller = controller;
+    _progressTimer = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => _persistProgress(),
+    );
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusNode.requestFocus();
     });
+  }
+
+  void _resolveInitialResumePosition() {
+    final explicit = widget.initialPositionSec;
+    if (explicit != null && explicit.isFinite && explicit > 2.0) {
+      _resumeTargetSec = explicit;
+      _lastCurrentSec = explicit;
+      return;
+    }
+    final movieId = widget.movieId?.trim() ?? '';
+    if (movieId.isNotEmpty) {
+      final saved = LocalUserStore.instance.getProgressForMovie(
+        movieId,
+        episodeSlug: widget.episodeSlug,
+      );
+      if (saved != null && saved.currentSec > 2.0) {
+        _resumeTargetSec = saved.currentSec;
+        _lastCurrentSec = saved.currentSec;
+        _lastDurationSec = saved.durationSec;
+      }
+    }
+  }
+
+  void _handleProgressMessage(JavaScriptMessage msg) {
+    try {
+      final decoded = jsonDecode(msg.message);
+      if (decoded is! Map) return;
+      final type = (decoded['type'] ?? '').toString();
+      final ct = (decoded['currentTime'] as num?)?.toDouble();
+      final dur = (decoded['duration'] as num?)?.toDouble();
+      if (ct != null && ct.isFinite && ct >= 0) {
+        _lastCurrentSec = ct;
+      }
+      if (dur != null && dur.isFinite && dur > 0) {
+        _lastDurationSec = dur;
+      }
+      if (type == 'resumed' && mounted && ct != null && ct > 2.0) {
+        _showOsdFeedback(
+          Icons.history_rounded,
+          'Tiếp tục từ ${WatchProgressItem.formatDurationSec(ct)}',
+        );
+      } else if (type == 'pause' || type == 'unload') {
+        _persistProgress();
+      }
+    } catch (_) {}
+  }
+
+  void _persistProgress() {
+    final movieId = widget.movieId?.trim() ?? '';
+    if (movieId.isEmpty || !_lastCurrentSec.isFinite || _lastCurrentSec < 1.0) {
+      return;
+    }
+    LocalUserStore.instance.saveWatchProgress(
+      WatchProgressItem(
+        movieId: movieId,
+        title: (widget.movieTitle != null && widget.movieTitle!.trim().isNotEmpty)
+            ? widget.movieTitle!.trim()
+            : widget.title,
+        posterUrl: widget.posterUrl ?? '',
+        episodeSlug: widget.episodeSlug ?? '',
+        episodeName: widget.episodeName ?? '',
+        streamUrl: widget.url,
+        currentSec: _lastCurrentSec,
+        durationSec: _lastDurationSec,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      _persistProgress();
+    }
   }
 
   void _scheduleHideControls() {
@@ -135,8 +239,90 @@ class _ScreenWatchState extends State<ScreenWatch> {
   }
 
   void _injectAutoPlay() {
-    const js = '''
+    final resumeSec = _resumeTargetSec > 2.0 ? _resumeTargetSec : 0.0;
+    final js = '''
       (function() {
+        var resumeTarget = $resumeSec;
+        var hasResumed = resumeTarget <= 2;
+
+        function postProgress(type) {
+          try {
+            if (!window.WatchProgressBridge || !window.WatchProgressBridge.postMessage) return;
+            var ct = 0;
+            var dur = 0;
+            var paused = true;
+            if (window.jwplayer && typeof window.jwplayer === 'function') {
+              var p = window.jwplayer();
+              if (p && typeof p.getPosition === 'function') {
+                ct = Number(p.getPosition()) || 0;
+                dur = Number(p.getDuration()) || 0;
+                paused = p.getState && p.getState() !== 'playing';
+              }
+            }
+            if (ct <= 0) {
+              var v = document.querySelector('video');
+              if (v) {
+                ct = Number(v.currentTime) || 0;
+                dur = Number(v.duration) || 0;
+                paused = !!v.paused;
+              }
+            }
+            if (Number.isFinite(ct) && ct >= 0) {
+              window.WatchProgressBridge.postMessage(JSON.stringify({
+                type: type,
+                currentTime: ct,
+                duration: Number.isFinite(dur) ? dur : 0,
+                paused: paused
+              }));
+            }
+          } catch(e) {}
+        }
+
+        function tryResume() {
+          if (hasResumed) return;
+          try {
+            if (window.jwplayer && typeof window.jwplayer === 'function') {
+              var p = window.jwplayer();
+              if (p && typeof p.seek === 'function') {
+                var dur = Number(p.getDuration && p.getDuration()) || 0;
+                var state = p.getState ? p.getState() : '';
+                if (dur > 0 || state === 'playing' || state === 'buffering') {
+                  var safeT = (dur > 10 && resumeTarget >= dur - 5) ? Math.max(0, dur - 10) : resumeTarget;
+                  p.seek(safeT);
+                  hasResumed = true;
+                  if (window.WatchProgressBridge && window.WatchProgressBridge.postMessage) {
+                    window.WatchProgressBridge.postMessage(JSON.stringify({ type: 'resumed', currentTime: safeT, duration: dur }));
+                  }
+                  return;
+                }
+              }
+            }
+          } catch(e) {}
+
+          var v = document.querySelector('video');
+          if (v && v.readyState >= 1) {
+            var dur = Number(v.duration) || 0;
+            var safeT = (dur > 10 && resumeTarget >= dur - 5) ? Math.max(0, dur - 10) : resumeTarget;
+            try {
+              v.currentTime = safeT;
+              hasResumed = true;
+              if (window.WatchProgressBridge && window.WatchProgressBridge.postMessage) {
+                window.WatchProgressBridge.postMessage(JSON.stringify({ type: 'resumed', currentTime: safeT, duration: dur }));
+              }
+            } catch(e) {}
+          }
+        }
+
+        function bindVideoListeners() {
+          var v = document.querySelector('video');
+          if (v && !v.__wpProgressBound) {
+            v.__wpProgressBound = true;
+            v.addEventListener('pause', function() { postProgress('pause'); });
+            v.addEventListener('seeked', function() { postProgress('progress'); });
+            v.addEventListener('loadedmetadata', function() { tryResume(); });
+          }
+        }
+
         function tryPlay() {
           try {
             if (window.jwplayer && typeof window.jwplayer === 'function') {
@@ -168,15 +354,30 @@ class _ScreenWatchState extends State<ScreenWatch> {
         }
 
         tryPlay();
+        bindVideoListeners();
+        tryResume();
         var count = 0;
         var timer = setInterval(function() {
           count++;
           tryPlay();
+          bindVideoListeners();
+          tryResume();
           var v = document.querySelector('video');
-          if ((v && !v.paused) || count > 20) {
+          if (hasResumed && ((v && !v.paused) || count > 20)) {
+            clearInterval(timer);
+          } else if (count > 55) {
             clearInterval(timer);
           }
         }, 350);
+
+        if (!window.__wpProgressInterval) {
+          window.__wpProgressInterval = setInterval(function() {
+            bindVideoListeners();
+            postProgress('progress');
+          }, 3000);
+          window.addEventListener('pagehide', function() { postProgress('unload'); });
+          window.addEventListener('beforeunload', function() { postProgress('unload'); });
+        }
       })();
     ''';
     _controller.runJavaScript(js);
@@ -294,6 +495,9 @@ class _ScreenWatchState extends State<ScreenWatch> {
 
   @override
   void dispose() {
+    _persistProgress();
+    WidgetsBinding.instance.removeObserver(this);
+    _progressTimer?.cancel();
     _hideTimer?.cancel();
     _osdTimer?.cancel();
     _focusNode.dispose();
@@ -320,6 +524,7 @@ class _ScreenWatchState extends State<ScreenWatch> {
     return PopScope(
       canPop: true,
       onPopInvokedWithResult: (didPop, result) {
+        _persistProgress();
         if (!didPop) {
           Navigator.of(context).pop();
         }
@@ -403,6 +608,52 @@ class _ScreenWatchState extends State<ScreenWatch> {
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),
+                            if (widget.movieId != null &&
+                                widget.movieId!.trim().isNotEmpty) ...[
+                              const SizedBox(width: 10),
+                              ValueListenableBuilder<Set<String>>(
+                                valueListenable: MyListStore.savedIds,
+                                builder: (context, savedSet, _) {
+                                  final isFav = savedSet.contains(widget.movieId);
+                                  return ScaleTap(
+                                    onTap: () {
+                                      _revealControlsTemporarily();
+                                      MyListStore.toggleSaved(
+                                        context,
+                                        widget.movieId,
+                                        title: widget.movieTitle ?? widget.title,
+                                        posterUrl: widget.posterUrl,
+                                      );
+                                    },
+                                    showFocusRing: true,
+                                    focusBorderRadius: 24,
+                                    child: Container(
+                                      width: isTv ? 44 : 38,
+                                      height: isTv ? 44 : 38,
+                                      decoration: BoxDecoration(
+                                        color: isFav
+                                            ? const Color(0x40E50914)
+                                            : const Color(0x99000000),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: isFav
+                                              ? kNetflixRed
+                                              : Colors.white24,
+                                          width: 1,
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        isFav
+                                            ? Icons.favorite_rounded
+                                            : Icons.favorite_border_rounded,
+                                        color: isFav ? kNetflixRed : Colors.white,
+                                        size: isTv ? 22 : 19,
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -464,9 +715,9 @@ class _ScreenWatchState extends State<ScreenWatch> {
                               end: Alignment.bottomCenter,
                             ),
                           ),
-                          child: Row(
+                          child: const Row(
                             mainAxisAlignment: MainAxisAlignment.center,
-                            children: const [
+                            children: [
                               _TvRemoteHintChip(
                                 keyLabel: 'OK / ⏯',
                                 actionLabel: 'Phát • Tạm dừng',
@@ -520,7 +771,7 @@ class _TvRemoteHintChip extends StatelessWidget {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
           decoration: BoxDecoration(
-            color: Colors.white.withOpacity(0.16),
+            color: Colors.white.withValues(alpha: 0.16),
             borderRadius: BorderRadius.circular(5),
             border: Border.all(color: Colors.white30, width: 1),
           ),

@@ -137,7 +137,7 @@ class _BackgroundCardState extends State<BackgroundCard> {
                 rank: index + 1,
                 isLandscape: true,
                 isTv: isTv,
-                autofocusPlay: isTv && index == _activeIndex,
+                autofocusPlay: isTv && index == 0,
                 onPrevSlide: slides.length > 1 ? () => _jumpRelative(-1) : null,
                 onNextSlide: slides.length > 1 ? () => _jumpRelative(1) : null,
               ),

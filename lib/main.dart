@@ -6,6 +6,7 @@ import 'package:netflix_clone/application/downloads/downloads_bloc.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
 import 'package:netflix_clone/core/remote_config/remote_config_service.dart';
 import 'package:netflix_clone/domain/core/di/injectable.dart';
+import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
 import 'package:netflix_clone/presentation/splash/screen_splash.dart';
 import 'package:netflix_clone/presentation/widgets/smooth_ui.dart';
 
@@ -41,6 +42,8 @@ Future<void> main() async {
     ]);
   }
   await configureInjection();
+  LocalUserStore.instance.onFavoritesSynced = MyListStore.syncFromLocalStore;
+  await LocalUserStore.instance.init();
   RemoteConfigService.bootstrap();
   runApp(const MyApp());
 }

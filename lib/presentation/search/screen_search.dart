@@ -5,6 +5,7 @@ import 'package:netflix_clone/application/search/search_bloc.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
 import 'package:netflix_clone/domain/core/debounce/debounce.dart';
 import 'package:netflix_clone/domain/search/model/search_resp/search_resp.dart';
+import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
 import 'package:netflix_clone/presentation/category/screen_category_movies.dart';
 import 'package:netflix_clone/presentation/search/widget/search_idel.dart';
 import 'package:netflix_clone/presentation/search/widget/search_result.dart';
@@ -31,6 +32,7 @@ class _ScreenSearchState extends State<ScreenSearch> {
   String? _selectedGenreName;
   String? _selectedCountrySlug;
   String? _selectedCountryName;
+  bool _searchBarFocused = false;
 
   @override
   void initState() {
@@ -48,6 +50,20 @@ class _ScreenSearchState extends State<ScreenSearch> {
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _runImmediateSearch(String rawQuery, {bool updateTextField = false}) {
+    final trimmed = rawQuery.trim();
+    if (trimmed.isEmpty) return;
+    if (updateTextField) {
+      _searchController.text = trimmed;
+      _searchController.selection = TextSelection.fromPosition(
+        TextPosition(offset: trimmed.length),
+      );
+    }
+    LocalUserStore.instance.addSearchQuery(trimmed);
+    context.read<SearchBloc>().add(SerachMovie(movieQuery: trimmed));
+    setState(() {});
   }
 
   void _clearFilters() {
@@ -147,7 +163,35 @@ class _ScreenSearchState extends State<ScreenSearch> {
                       const SizedBox(width: 8),
                     ],
                     Expanded(
-                      child: CupertinoSearchTextField(
+                      child: Focus(
+                        skipTraversal: true,
+                        canRequestFocus: false,
+                        onFocusChange: (focused) {
+                          if (_searchBarFocused != focused) {
+                            setState(() => _searchBarFocused = focused);
+                          }
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 150),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(13),
+                            border: Border.all(
+                              color: _searchBarFocused
+                                  ? Colors.white
+                                  : Colors.transparent,
+                              width: _searchBarFocused ? 2.0 : 0.0,
+                            ),
+                            boxShadow: _searchBarFocused
+                                ? const [
+                                    BoxShadow(
+                                      color: Color(0x99E50914),
+                                      blurRadius: 12,
+                                      spreadRadius: 1,
+                                    ),
+                                  ]
+                                : null,
+                          ),
+                          child: CupertinoSearchTextField(
                         controller: _searchController,
                         backgroundColor: kCardColor,
                         borderRadius: BorderRadius.circular(12),
@@ -173,20 +217,31 @@ class _ScreenSearchState extends State<ScreenSearch> {
                           color: Color(0xFF78788A),
                           fontSize: 14,
                         ),
+                        onSubmitted: (value) {
+                          _runImmediateSearch(value);
+                        },
                         onChanged: (value) {
-                          if (value.trim().isEmpty) {
+                          final trimmed = value.trim();
+                          if (trimmed.isEmpty) {
                             context.read<SearchBloc>().add(const Initalize());
                             setState(() {});
                             return;
                           }
                           _debouncer.run(() {
                             if (!mounted) return;
+                            final latest = _searchController.text.trim();
+                            if (latest.isEmpty) return;
+                            if (latest.length >= 2) {
+                              LocalUserStore.instance.addSearchQuery(latest);
+                            }
                             context.read<SearchBloc>().add(
-                                  SerachMovie(movieQuery: value.trim()),
+                                  SerachMovie(movieQuery: latest),
                                 );
                           });
                           setState(() {});
                         },
+                      ),
+                        ),
                       ),
                     ),
                   ],
@@ -219,13 +274,10 @@ class _ScreenSearchState extends State<ScreenSearch> {
                             child: ScaleTap(
                               showFocusRing: true,
                               focusBorderRadius: 16,
-                              onTap: () {
-                                _searchController.text = kw;
-                                context
-                                    .read<SearchBloc>()
-                                    .add(SerachMovie(movieQuery: kw));
-                                setState(() {});
-                              },
+                              onTap: () => _runImmediateSearch(
+                                kw,
+                                updateTextField: true,
+                              ),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 11, vertical: 5),
@@ -390,6 +442,10 @@ class _ScreenSearchState extends State<ScreenSearch> {
                           state.searchResultList.isEmpty) {
                         return SearchIdelWidget(
                           bottomPadding: widget.isEmbeddedTab ? 90 : 16,
+                          onSelectHistoryQuery: (kw) => _runImmediateSearch(
+                            kw,
+                            updateTextField: true,
+                          ),
                         );
                       }
 
