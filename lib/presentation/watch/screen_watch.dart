@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
 import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
+import 'package:netflix_clone/infrastructure/watch_party/watch_party_service.dart';
 import 'package:netflix_clone/presentation/widgets/smooth_ui.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
@@ -120,9 +121,17 @@ class _ScreenWatchState extends State<ScreenWatch> with WidgetsBindingObserver {
       ..loadRequest(Uri.parse(playUrl));
 
     _controller = controller;
+    _sendWatchingTelemetry();
+    int tickCount = 0;
     _progressTimer = Timer.periodic(
       const Duration(seconds: 5),
-      (_) => _persistProgress(),
+      (_) {
+        _persistProgress();
+        tickCount += 1;
+        if (tickCount % 3 == 0) {
+          _sendWatchingTelemetry();
+        }
+      },
     );
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -173,6 +182,21 @@ class _ScreenWatchState extends State<ScreenWatch> with WidgetsBindingObserver {
         _persistProgress();
       }
     } catch (_) {}
+  }
+
+  void _sendWatchingTelemetry() {
+    final title = (widget.movieTitle != null && widget.movieTitle!.trim().isNotEmpty)
+        ? widget.movieTitle!.trim()
+        : widget.title;
+    WatchPartyService.instance.sendDeviceActivity(
+      status: 'watching',
+      movieSlug: widget.movieId?.trim(),
+      movieTitle: title,
+      episodeName: widget.episodeName,
+      posterUrl: widget.posterUrl,
+      currentTimeSec: _lastCurrentSec.isFinite ? _lastCurrentSec.floor() : 0,
+      durationSec: _lastDurationSec.isFinite ? _lastDurationSec.floor() : 0,
+    );
   }
 
   void _persistProgress() {
@@ -496,6 +520,7 @@ class _ScreenWatchState extends State<ScreenWatch> with WidgetsBindingObserver {
   @override
   void dispose() {
     _persistProgress();
+    WatchPartyService.instance.sendDeviceActivity(status: 'browsing');
     WidgetsBinding.instance.removeObserver(this);
     _progressTimer?.cancel();
     _hideTimer?.cancel();

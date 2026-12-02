@@ -8,6 +8,19 @@ import 'package:netflix_clone/domain/watch_party/models/watch_party_models.dart'
 import 'package:netflix_clone/infrastructure/local_storage/local_user_store.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
+/// Ban info pushed by WatchPartyServer when a device or IP is blocked.
+class DeviceBanInfo {
+  final String reason;
+  final int? expiresAt;
+  final String? banType;
+
+  const DeviceBanInfo({
+    required this.reason,
+    this.expiresAt,
+    this.banType,
+  });
+}
+
 /// Singleton Socket.IO & REST client for Watch Party.
 class WatchPartyService {
   WatchPartyService._internal();
@@ -66,8 +79,13 @@ class WatchPartyService {
   final _voiceSignalController =
       StreamController<Map<String, dynamic>>.broadcast();
   final _voicePeerDisconnectController = StreamController<String>.broadcast();
+  final _banController = StreamController<DeviceBanInfo?>.broadcast();
+  DeviceBanInfo? _currentBan;
+  bool _isTvDevice = false;
 
   Stream<bool> get connectionStream => _connectionController.stream;
+  Stream<DeviceBanInfo?> get banStream => _banController.stream;
+  DeviceBanInfo? get currentBan => _currentBan;
   Stream<String> get deepLinkRoomStream => _deepLinkRoomController.stream;
   String? get activeRoomPasscode => _activeRoomPasscode;
 
@@ -179,6 +197,46 @@ class WatchPartyService {
     return _username ?? 'Khán giả';
   }
 
+  void sendDeviceHello({bool? isTv}) {
+    if (isTv != null) _isTvDevice = isTv;
+    if (_socket == null || !_isConnected) return;
+    final platform = _isTvDevice
+        ? 'tv'
+        : (defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android');
+    final model = _isTvDevice
+        ? 'Android TV'
+        : (defaultTargetPlatform == TargetPlatform.iOS ? 'iOS Device' : 'Android Device');
+    _socket!.emit('DEVICE_HELLO', {
+      'deviceId': getOrCreateUserId(),
+      'username': username,
+      'platform': platform,
+      'deviceModel': model,
+    });
+  }
+
+  void sendDeviceActivity({
+    required String status,
+    String? movieSlug,
+    String? movieTitle,
+    String? episodeName,
+    String? posterUrl,
+    int? currentTimeSec,
+    int? durationSec,
+  }) {
+    if (_socket == null || !_isConnected) return;
+    _socket!.emit('DEVICE_ACTIVITY', {
+      'deviceId': getOrCreateUserId(),
+      'username': username,
+      'status': status,
+      if (movieSlug != null) 'movieSlug': movieSlug,
+      if (movieTitle != null) 'movieTitle': movieTitle,
+      if (episodeName != null) 'episodeName': episodeName,
+      if (posterUrl != null) 'posterUrl': posterUrl,
+      if (currentTimeSec != null) 'currentTimeSec': currentTimeSec,
+      if (durationSec != null) 'durationSec': durationSec,
+    });
+  }
+
   set username(String value) {
     final trimmed = value.trim();
     if (trimmed.isNotEmpty) {
@@ -221,6 +279,7 @@ class WatchPartyService {
       _sendPingSync();
       _startPingTimer();
       _startHttpKeepAliveTimer();
+      sendDeviceHello(isTv: _isTvDevice);
       // Tự động rejoin phòng nếu socket vừa reconnect (tránh bị out sau 15-20 phút)
       if (_activeRoomId != null && _activeRoomId!.isNotEmpty) {
         socket.emit('JOIN_ROOM', {
@@ -233,6 +292,18 @@ class WatchPartyService {
         });
       }
       fetchLobbyRooms();
+    });
+
+    socket.on('USER_BANNED', (data) {
+      if (data is Map) {
+        final map = Map<String, dynamic>.from(data);
+        _currentBan = DeviceBanInfo(
+          reason: (map['reason'] ?? 'Thiết bị của bạn đã bị tạm chặn').toString(),
+          expiresAt: (map['expiresAt'] as num?)?.toInt(),
+          banType: map['banType']?.toString(),
+        );
+        _banController.add(_currentBan);
+      }
     });
 
     socket.onDisconnect((_) {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -24,6 +26,8 @@ class ScreenMainPage extends StatefulWidget {
 
 class _ScreenMainPageState extends State<ScreenMainPage> {
   static const _deepLinkChannel = MethodChannel('com.example.netflix_clone/cast');
+  StreamSubscription<DeviceBanInfo?>? _banSub;
+  DeviceBanInfo? _banInfo;
 
   late final List<FocusNode> _pageFocusNodes = List.generate(
     5,
@@ -48,10 +52,16 @@ class _ScreenMainPageState extends State<ScreenMainPage> {
 
   @override
   void dispose() {
+    _banSub?.cancel();
+    LocalUserStore.instance.displayNameNotifier.removeListener(_onLocalUserChanged);
     for (final node in _pageFocusNodes) {
       node.dispose();
     }
     super.dispose();
+  }
+
+  void _onLocalUserChanged() {
+    WatchPartyService.instance.sendDeviceHello(isTv: TvMode.isNativeAndroidTv);
   }
 
   void _moveFocusToActiveTabContent() {
@@ -69,6 +79,13 @@ class _ScreenMainPageState extends State<ScreenMainPage> {
   void initState() {
     super.initState();
     _initDeepLinks();
+    _banInfo = WatchPartyService.instance.currentBan;
+    _banSub = WatchPartyService.instance.banStream.listen((ban) {
+      if (mounted) {
+        setState(() => _banInfo = ban);
+      }
+    });
+    LocalUserStore.instance.displayNameNotifier.addListener(_onLocalUserChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final homeBloc = context.read<HomeBloc>();
@@ -85,6 +102,8 @@ class _ScreenMainPageState extends State<ScreenMainPage> {
           barrierDismissible: false,
         );
       }
+      WatchPartyService.instance.connect();
+      WatchPartyService.instance.sendDeviceHello(isTv: TvMode.isNativeAndroidTv);
     });
   }
 
@@ -140,6 +159,49 @@ class _ScreenMainPageState extends State<ScreenMainPage> {
         );
       },
     );
+
+    if (_banInfo != null) {
+      return PopScope(
+        canPop: false,
+        child: Scaffold(
+          backgroundColor: const Color(0xFF0A0A12),
+          body: Center(
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 420),
+              margin: const EdgeInsets.all(24),
+              padding: const EdgeInsets.all(24),
+              decoration: BoxDecoration(
+                color: const Color(0xFF161622),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: Colors.redAccent.withValues(alpha: 0.4)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.block_rounded, color: Colors.redAccent, size: 52),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Thiết bị đã bị tạm chặn',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 19,
+                      fontWeight: FontWeight.bold,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _banInfo!.reason,
+                    style: const TextStyle(color: Colors.white70, fontSize: 14),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     if (isTv) {
       return Scaffold(
