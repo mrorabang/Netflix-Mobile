@@ -22,15 +22,15 @@ class EpisodeItemModel {
   String get streamUrl => linkM3u8.isNotEmpty ? linkM3u8 : linkEmbed;
 
   factory EpisodeItemModel.fromJson(Map<String, dynamic> json) {
-    final m3u8 = (json['link_m3u8'] as String? ?? '').trim();
-    String link = (json['link_embed'] as String? ?? '').trim();
+    final m3u8 = (json['link_m3u8'] ?? '').toString().trim();
+    String link = (json['link_embed'] ?? '').toString().trim();
     if (link.isEmpty) {
       link = m3u8;
     }
     return EpisodeItemModel(
-      name: (json['name'] as String? ?? 'Full').trim(),
-      slug: (json['slug'] as String? ?? '').trim(),
-      filename: (json['filename'] as String? ?? '').trim(),
+      name: (json['name'] ?? 'Full').toString().trim(),
+      slug: (json['slug'] ?? '').toString().trim(),
+      filename: (json['filename'] ?? '').toString().trim(),
       linkEmbed: link,
       linkM3u8: m3u8,
     );
@@ -103,25 +103,31 @@ class DescriptionResp {
   }
 
   factory DescriptionResp.fromApiJson(Map<String, dynamic> json) {
-    final movie = (json['movie'] as Map<String, dynamic>?) ??
-        (json['data'] is Map ? (json['data']['item'] as Map<String, dynamic>?) : null) ??
-        {};
+    final rawData = json['data'] is Map ? Map<String, dynamic>.from(json['data'] as Map) : null;
+    final rawMovie = json['movie'] is Map
+        ? Map<String, dynamic>.from(json['movie'] as Map)
+        : (rawData?['item'] is Map ? Map<String, dynamic>.from(rawData!['item'] as Map) : <String, dynamic>{});
+    final movie = rawMovie;
     if (movie.isNotEmpty) {
-      Tmdb4kService.registerFromApiJson(movie);
+      try {
+        Tmdb4kService.registerFromApiJson(movie);
+      } catch (_) {}
     }
-    final episodesRaw = (json['episodes'] as List?) ??
-        (json['data'] is Map ? (json['data']['episodes'] as List?) : null) ??
-        [];
+    final episodesRaw = (json['episodes'] is List ? json['episodes'] as List : null) ??
+        (rawData?['episodes'] is List ? rawData!['episodes'] as List : null) ??
+        (movie['episodes'] is List ? movie['episodes'] as List : null) ??
+        const [];
     List<EpisodeItemModel> epList = [];
 
     // Search all servers to find one that has episodes with links
     for (final srv in episodesRaw) {
-      if (srv is Map<String, dynamic>) {
-        final serverData = srv['server_data'] as List? ?? [];
+      if (srv is Map) {
+        final srvMap = Map<String, dynamic>.from(srv);
+        final serverData = srvMap['server_data'] is List ? srvMap['server_data'] as List : const [];
         final items = serverData
-            .whereType<Map<String, dynamic>>()
-            .map((e) => EpisodeItemModel.fromJson(e))
-            .where((ep) => ep.linkEmbed.isNotEmpty)
+            .whereType<Map>()
+            .map((e) => EpisodeItemModel.fromJson(Map<String, dynamic>.from(e)))
+            .where((ep) => ep.linkEmbed.isNotEmpty || ep.linkM3u8.isNotEmpty)
             .toList();
         if (items.isNotEmpty) {
           epList = items;
@@ -131,7 +137,7 @@ class DescriptionResp {
     }
 
     // If still empty, check for trailer_url
-    final trailer = (movie['trailer_url'] as String? ?? '').trim();
+    final trailer = (movie['trailer_url'] ?? '').toString().trim();
     if (epList.isEmpty && trailer.isNotEmpty) {
       epList.add(EpisodeItemModel(
         name: 'Trailer',
@@ -142,7 +148,7 @@ class DescriptionResp {
     }
 
     // Clean HTML from overview
-    String rawContent = (movie['content'] as String? ?? '').trim();
+    String rawContent = (movie['content'] ?? '').toString().trim();
     rawContent = rawContent
         .replaceAll(RegExp(r'<[^>]*>'), ' ')
         .replaceAll('&nbsp;', ' ')
@@ -152,18 +158,20 @@ class DescriptionResp {
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
 
-    final cdn = json['APP_DOMAIN_CDN_IMAGE'] as String? ??
-        (json['data'] is Map ? json['data']['APP_DOMAIN_CDN_IMAGE'] as String? : null) ??
+    final cdn = (json['APP_DOMAIN_CDN_IMAGE'] ?? rawData?['APP_DOMAIN_CDN_IMAGE'])?.toString() ??
         (movie['poster_url']?.toString().startsWith('http') == true
             ? null
             : 'https://phimimg.com');
 
     final poster = resolveImageUrl(movie['poster_url'], movie['thumb_url'], cdn);
-    final double? vote = double.tryParse(movie['tmdb']?['vote_average']?.toString() ?? '');
+    final tmdbRaw = movie['tmdb'];
+    final double? vote = tmdbRaw is Map
+        ? double.tryParse(tmdbRaw['vote_average']?.toString() ?? '')
+        : null;
 
-    final quality = movie['quality'] as String? ?? 'HD';
-    final lang = movie['lang'] as String? ?? 'Vietsub';
-    String time = (movie['time'] as String? ?? '').trim();
+    final quality = (movie['quality'] ?? 'HD').toString().trim();
+    final lang = (movie['lang'] ?? 'Vietsub').toString().trim();
+    String time = (movie['time'] ?? '').toString().trim();
     if (time.isNotEmpty && !time.contains('phút') && !time.endsWith('m')) {
       time = '${time}m';
     }
@@ -171,8 +179,8 @@ class DescriptionResp {
 
     return DescriptionResp(
       id: 0,
-      title: (movie['name'] as String? ?? movie['title'] as String? ?? '').trim(),
-      originalTitle: (movie['origin_name'] as String? ?? '').trim(),
+      title: (movie['name'] ?? movie['title'] ?? '').toString().trim(),
+      originalTitle: (movie['origin_name'] ?? '').toString().trim(),
       overview: rawContent,
       posterPath: poster,
       backdropPath: poster,

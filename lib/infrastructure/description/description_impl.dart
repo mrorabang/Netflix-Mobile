@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:developer';
 
 import 'package:dio/dio.dart';
@@ -12,9 +13,27 @@ import '../../domain/description/description_service.dart';
 @LazySingleton(as: DescriptionService)
 class DescriptionMovie implements DescriptionService {
   final Dio _dio = Dio(BaseOptions(
-    connectTimeout: 8000,
-    receiveTimeout: 8000,
+    connectTimeout: 10000,
+    receiveTimeout: 12000,
   ));
+
+  Future<void> _tryEnrichWithTmdb4k(String cleanId, DescriptionResp target) async {
+    try {
+      final tmdb4k = await Tmdb4kService.fetch4kForSlug(
+        cleanId,
+        fallbackTitle: target.originalTitle?.isNotEmpty == true
+            ? target.originalTitle
+            : target.title,
+      ).timeout(const Duration(milliseconds: 1800), onTimeout: () => null);
+      if (tmdb4k != null) {
+        target.backdropPath = tmdb4k.backdrop4kUrl ?? target.backdropPath;
+        target.posterPath =
+            tmdb4k.backdrop4kUrl ?? tmdb4k.poster4kUrl ?? target.posterPath;
+      }
+    } catch (_) {
+      // Không bao giờ để lỗi TMDB làm hỏng trang chi tiết phim
+    }
+  }
 
   @override
   Future<Either<MainFailure, DescriptionResp>> getMovieDescription(
@@ -26,11 +45,12 @@ class DescriptionMovie implements DescriptionService {
       return const Left(MainFailure.clientFailure());
     }
 
-    final endpoints = [
+    final endpoints = <String>{
       'https://phimapi.com/phim/$cleanId',
       '${ApiEndPoints.movieDetail}$cleanId',
+      'https://ophim1.com/v1/api/phim/$cleanId',
       'https://ophim1.com/phim/$cleanId',
-    ];
+    }.toList();
 
     DescriptionResp? candidateResp;
 
@@ -38,28 +58,27 @@ class DescriptionMovie implements DescriptionService {
       try {
         final response = await _dio.get(url);
         if (response.statusCode == 200 || response.statusCode == 201) {
-          final data = response.data;
-          if (data is Map<String, dynamic> &&
-              (data['status'] == true || data['status'] == 'success')) {
-            final result = DescriptionResp.fromApiJson(data);
-            if (result.title != null && result.title!.isNotEmpty) {
-              // If this source has playable episodes, return it immediately!
-              if (result.episodeList.isNotEmpty) {
-                final tmdb4k = await Tmdb4kService.fetch4kForSlug(
-                  cleanId,
-                  fallbackTitle: result.originalTitle?.isNotEmpty == true
-                      ? result.originalTitle
-                      : result.title,
-                );
-                if (tmdb4k != null) {
-                  result.backdropPath =
-                      tmdb4k.backdrop4kUrl ?? result.backdropPath;
-                  result.posterPath =
-                      tmdb4k.backdrop4kUrl ?? tmdb4k.poster4kUrl ?? result.posterPath;
+          dynamic raw = response.data;
+          if (raw is String) {
+            try {
+              raw = jsonDecode(raw);
+            } catch (_) {
+              continue;
+            }
+          }
+          if (raw is Map) {
+            final data = Map<String, dynamic>.from(raw);
+            final hasPayload = data['movie'] is Map ||
+                (data['data'] is Map && (data['data'] as Map)['item'] is Map);
+            if (hasPayload || data['status'] == true || data['status'] == 'success') {
+              final result = DescriptionResp.fromApiJson(data);
+              if (result.title != null && result.title!.isNotEmpty) {
+                if (result.episodeList.isNotEmpty) {
+                  await _tryEnrichWithTmdb4k(cleanId, result);
+                  return Right(result);
                 }
-                return Right(result);
+                candidateResp ??= result;
               }
-              candidateResp ??= result;
             }
           }
         }
@@ -69,19 +88,7 @@ class DescriptionMovie implements DescriptionService {
     }
 
     if (candidateResp != null) {
-      final tmdb4k = await Tmdb4kService.fetch4kForSlug(
-        cleanId,
-        fallbackTitle: candidateResp.originalTitle?.isNotEmpty == true
-            ? candidateResp.originalTitle
-            : candidateResp.title,
-      );
-      if (tmdb4k != null) {
-        candidateResp.backdropPath =
-            tmdb4k.backdrop4kUrl ?? candidateResp.backdropPath;
-        candidateResp.posterPath = tmdb4k.backdrop4kUrl ??
-            tmdb4k.poster4kUrl ??
-            candidateResp.posterPath;
-      }
+      await _tryEnrichWithTmdb4k(cleanId, candidateResp);
       return Right(candidateResp);
     }
     return const Left(MainFailure.serverFailure());

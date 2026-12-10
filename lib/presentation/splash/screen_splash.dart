@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:netflix_clone/application/home/home_bloc.dart';
@@ -16,6 +17,8 @@ class ScreenSplash extends StatefulWidget {
 
 class _ScreenSplashState extends State<ScreenSplash>
     with SingleTickerProviderStateMixin {
+  static const _platformChannel = MethodChannel('com.example.netflix_clone/cast');
+  String _appVersion = '1.1.4';
   late final AnimationController _controller;
   late final Animation<double> _glowOpacity;
   late final Animation<double> _titleOpacity;
@@ -88,8 +91,20 @@ class _ScreenSplashState extends State<ScreenSplash>
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _loadBuildVersion();
       _runIntroAndNavigate();
     });
+  }
+
+  Future<void> _loadBuildVersion() async {
+    try {
+      final v = await _platformChannel.invokeMethod<String>('getAppVersion');
+      if (mounted && v != null && v.trim().isNotEmpty) {
+        setState(() => _appVersion = v.trim());
+      }
+    } catch (_) {
+      // Giữ fallback từ pubspec version
+    }
   }
 
   @override
@@ -155,7 +170,7 @@ class _ScreenSplashState extends State<ScreenSplash>
         animation: _controller,
         builder: (context, _) {
           final shimmer = _shimmerProgress.value;
-          return Center(
+          return SizedBox.expand(
             child: Stack(
               alignment: Alignment.center,
               children: [
@@ -248,6 +263,22 @@ class _ScreenSplashState extends State<ScreenSplash>
                     ),
                   ),
                 ],
+              ),
+              Positioned(
+                right: 18,
+                bottom: 14,
+                child: SafeArea(
+                  top: false,
+                  child: Text(
+                    'v$_appVersion',
+                    style: GoogleFonts.montserrat(
+                      color: const Color(0x66FFFFFF),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: 1.2,
+                    ),
+                  ),
+                ),
               ),
             ],
             ),

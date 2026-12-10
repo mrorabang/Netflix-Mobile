@@ -66,6 +66,14 @@ class MainActivity: FlutterActivity() {
                     val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
                     result.success(isTvMode || hasLeanback)
                 }
+                "getAppVersion" -> {
+                    try {
+                        val pInfo = packageManager.getPackageInfo(packageName, 0)
+                        result.success(pInfo.versionName ?: "")
+                    } catch (e: Exception) {
+                        result.success("")
+                    }
+                }
                 "setMediaAudioRouting" -> {
                     volumeControlStream = AudioManager.STREAM_MUSIC
                     val resetMode = call.argument<Boolean>("resetMode") ?: false

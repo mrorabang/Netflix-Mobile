@@ -37,6 +37,9 @@ import Flutter
           result(true)
         case "isAndroidTv":
           result(false)
+        case "getAppVersion":
+          let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+          result(version)
         case "getInitialDeepLink":
           result(nil)
         default:
