@@ -73,13 +73,21 @@ String buildWatchPartyHlsHtml({
       }
 
       function safePlay() {
-        video.muted = false;
+        try {
+          video.muted = !!userMovieMuted;
+          video.volume = isDucked ? 0.35 : userMovieVolume;
+        } catch (e) {}
         var p = video.play();
         if (p && typeof p.catch === 'function') {
           p.catch(function() {
             video.muted = true;
             video.play().then(function() {
-              setTimeout(function() { video.muted = false; }, 350);
+              setTimeout(function() {
+                try {
+                  video.muted = !!userMovieMuted;
+                  video.volume = isDucked ? 0.35 : userMovieVolume;
+                } catch (e) {}
+              }, 350);
             }).catch(function() {
               post('autoplay_blocked');
             });
@@ -231,13 +239,71 @@ String buildWatchPartyHlsHtml({
       var peers = {};
       var pendingCandidates = {};
       var remoteAudios = {};
+      var remoteVoiceNodes = {};
       var audioCtx = null;
+      var playbackAudioCtx = null;
       var speakTimer = null;
       var duckTimer = null;
       var isDucked = false;
       var userMovieVolume = 1.0;
       var userMovieMuted = false;
       var voiceVolume = 1.0;
+
+      function ensurePlaybackAudioCtx() {
+        try {
+          var AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          if (!playbackAudioCtx) {
+            playbackAudioCtx = new AC();
+          }
+          if (playbackAudioCtx.state === 'suspended') {
+            playbackAudioCtx.resume().catch(function() {});
+          }
+          return playbackAudioCtx;
+        } catch (e) {
+          return null;
+        }
+      }
+
+      ['pointerdown', 'touchstart', 'click'].forEach(function(evtName) {
+        window.addEventListener(evtName, function() {
+          ensurePlaybackAudioCtx();
+        }, { passive: true });
+      });
+
+      function detachRemoteVoiceNode(pid) {
+        var node = remoteVoiceNodes[pid];
+        if (!node) return;
+        try { node.src.disconnect(); } catch (e) {}
+        try { node.gain.disconnect(); } catch (e) {}
+        delete remoteVoiceNodes[pid];
+      }
+
+      function routeRemoteVoiceToMediaStream(targetId, stream, fallbackEl) {
+        detachRemoteVoiceNode(targetId);
+        var ctx = ensurePlaybackAudioCtx();
+        if (!ctx) {
+          fallbackEl.muted = voiceVolume <= 0.001;
+          fallbackEl.volume = voiceVolume;
+          return;
+        }
+        try {
+          // Giữ <audio> ở trạng thái muted để Chromium vẫn giải mã packet WebRTC
+          // trong khi luồng âm thanh thực đi ra qua AudioContext (Android STREAM_MUSIC chung với phim).
+          fallbackEl.muted = true;
+          var srcNode = ctx.createMediaStreamSource(stream);
+          var gainNode = ctx.createGain();
+          gainNode.gain.value = voiceVolume;
+          srcNode.connect(gainNode);
+          gainNode.connect(ctx.destination);
+          remoteVoiceNodes[targetId] = { src: srcNode, gain: gainNode };
+          voiceLog('routed remote voice to STREAM_MUSIC AudioContext peer=' + targetId);
+        } catch (err) {
+          voiceLog('AudioContext voice route fallback peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
+          fallbackEl.muted = voiceVolume <= 0.001;
+          fallbackEl.volume = voiceVolume;
+        }
+      }
       var RTC_CFG = {
         iceCandidatePoolSize: 4,
         iceServers: $encodedIceServers
@@ -422,8 +488,7 @@ String buildWatchPartyHlsHtml({
             remoteAudios[targetId] = el;
           }
           el.srcObject = rs;
-          el.volume = voiceVolume;
-          el.muted = voiceVolume <= 0.001;
+          routeRemoteVoiceToMediaStream(targetId, rs, el);
           el.play().catch(function(err) {
             voiceLog('remote audio play blocked peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
           });
@@ -575,7 +640,11 @@ String buildWatchPartyHlsHtml({
           var v = Math.max(0, Math.min(1, Number(vol)));
           if (!isFinite(v)) return;
           voiceVolume = v;
+          Object.keys(remoteVoiceNodes).forEach(function(pid) {
+            try { remoteVoiceNodes[pid].gain.gain.value = v; } catch (e) {}
+          });
           Object.keys(remoteAudios).forEach(function(pid) {
+            if (remoteVoiceNodes[pid]) return;
             var el = remoteAudios[pid];
             if (!el) return;
             try {
@@ -676,6 +745,7 @@ String buildWatchPartyHlsHtml({
             try { peers[pid].close(); } catch (e) {}
             delete peers[pid];
           }
+          detachRemoteVoiceNode(pid);
           if (remoteAudios[pid]) {
             try { remoteAudios[pid].srcObject = null; remoteAudios[pid].remove(); } catch (e) {}
             delete remoteAudios[pid];

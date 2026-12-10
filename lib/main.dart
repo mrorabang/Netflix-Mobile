@@ -18,6 +18,9 @@ import 'application/search/search_bloc.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Tăng bộ nhớ đệm ảnh RAM cho cả Android & iOS để cuộn qua lại không phải decode lại
+  PaintingBinding.instance.imageCache.maximumSize = 250;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 120 << 20;
   await TvMode.init();
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(

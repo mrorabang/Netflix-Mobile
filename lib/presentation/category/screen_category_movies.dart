@@ -163,7 +163,7 @@ class _ScreenCategoryMoviesState extends State<ScreenCategoryMovies> {
 
   void _onScroll() {
     if (_scrollController.position.pixels >=
-        _scrollController.position.maxScrollExtent - 350) {
+        _scrollController.position.maxScrollExtent - 1400) {
       if (!_isLoading && !_isLoadingMore && _hasMore) {
         _fetchMovies(isRefresh: false);
       }
@@ -675,7 +675,7 @@ class _ScreenCategoryMoviesState extends State<ScreenCategoryMovies> {
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
                   final movie = _movies[index];
-                  return _CategoryMovieCard(movie: movie);
+                  return RepaintBoundary(child: _CategoryMovieCard(movie: movie));
                 },
                 childCount: _movies.length,
               ),
@@ -762,7 +762,7 @@ class _CategoryMovieCardState extends State<_CategoryMovieCard> {
                   children: [
                     SmoothNetworkImage(
                       imageUrl: movie.posterUrl,
-                      cacheWidth: 650,
+                      cacheWidth: 360,
                     ),
                     if (movie.quality != null && movie.quality!.isNotEmpty)
                       Positioned(

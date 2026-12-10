@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -275,23 +274,20 @@ class _ScreenHomeState extends State<ScreenHome> {
 
   Widget _buildFloatingHeader(BuildContext context) {
     return RepaintBoundary(
-      child: ClipRect(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-          child: Container(
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                colors: [
-                  Color(0xEB0A0A0E),
-                  Color(0xC70A0A0E),
-                  Color(0x000A0A0E),
-                ],
-                stops: [0.0, 0.72, 1.0],
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-              ),
-            ),
-            child: SafeArea(
+      child: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            colors: [
+              Color(0xF20A0A0E),
+              Color(0xD90A0A0E),
+              Color(0x000A0A0E),
+            ],
+            stops: [0.0, 0.72, 1.0],
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+          ),
+        ),
+        child: SafeArea(
               bottom: false,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -444,9 +440,7 @@ class _ScreenHomeState extends State<ScreenHome> {
               ),
             ),
           ),
-        ),
-      ),
-    );
+        );
   }
 
   Widget _buildCategoryPill({

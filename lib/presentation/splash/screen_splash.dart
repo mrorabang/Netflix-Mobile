@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:netflix_clone/application/home/home_bloc.dart';
+import 'package:netflix_clone/application/hot_and_new/hot_and_new_bloc.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
+import 'package:netflix_clone/core/constants.dart';
 import 'package:netflix_clone/presentation/main_page/widgets/screen_main_page.dart';
 
 class ScreenSplash extends StatefulWidget {
@@ -95,9 +99,39 @@ class _ScreenSplashState extends State<ScreenSplash>
   }
 
   Future<void> _runIntroAndNavigate() async {
+    // Tải trước dữ liệu Home + Mới & Hot ngay trong lúc chạy intro splash (2.6s)
+    // để vào trang chính là hiện phim tức thì, không khựng chờ mạng.
+    try {
+      final homeBloc = context.read<HomeBloc>();
+      if (homeBloc.state.trendingMovieList.isEmpty) {
+        homeBloc.add(const GetHomeScreenData());
+      }
+      final hotBloc = context.read<HotAndNewBloc>();
+      if (hotBloc.state.comingSoonList.isEmpty) {
+        hotBloc.add(const LoadDataInComingSoon());
+      }
+    } catch (_) {}
+
     await _controller.forward();
     await Future.delayed(const Duration(milliseconds: 550));
     if (!mounted) return;
+
+    // Precache sẵn 8 poster đầu vào RAM imageCache trước khi chuyển trang
+    try {
+      final movies = context.read<HomeBloc>().state.trendingMovieList;
+      for (final m in movies.take(8)) {
+        final raw = m.posterPath ?? m.backdropPath ?? '';
+        if (raw.isEmpty) continue;
+        final url = resolveImageUrl(raw, null);
+        if (url.isNotEmpty) {
+          precacheImage(
+            ResizeImage(NetworkImage(url), width: 320),
+            context,
+          ).catchError((_) {});
+        }
+      }
+    } catch (_) {}
+
     Navigator.of(context).pushReplacement(
       PageRouteBuilder(
         transitionDuration: const Duration(milliseconds: 520),

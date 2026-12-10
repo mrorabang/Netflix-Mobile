@@ -74,7 +74,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   bool _isForceMuted = false;
   double _movieVolume = 1.0;
   bool _movieMuted = false;
-  double _voiceVolume = 1.0;
+  bool _showMovieVolumeBar = false;
   bool _showOverlayChat = true;
   bool _chatOverlayMuted = false;
   bool _showFullscreenUi = true;
@@ -116,6 +116,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _lastSyncedPlaying = _room.isPlaying;
 
     _syncLocalForceMuteFromRoom();
+    _setMediaAudioRouting(resetMode: true);
     _initVideoForRoom(_room, isLateJoin: true);
     _bindSocketStreams();
     _startTimers();
@@ -130,6 +131,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
   @override
   void dispose() {
+    _setMediaAudioRouting(resetMode: true);
     _heartbeatTimer?.cancel();
     _driftTimer?.cancel();
     _fullscreenUiHideTimer?.cancel();
@@ -940,6 +942,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _webController?.runJavaScript(
       'if (window.wpVoice) window.wpVoice.setMuted(${nextMuted ? 'true' : 'false'});',
     );
+    _setMediaAudioRouting(resetMode: nextMuted);
     _service.emitVoiceState(
       roomId: _room.roomId,
       isMuted: _isMuted,
@@ -1854,6 +1857,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                           ? Image.network(
                               poster,
                               fit: BoxFit.cover,
+                              cacheWidth: 360,
+                              gaplessPlayback: true,
+                              filterQuality: FilterQuality.low,
                               errorBuilder: (_, __, ___) => Container(
                                 color: const Color(0xFF1A1A24),
                                 alignment: Alignment.center,
@@ -2458,6 +2464,27 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                     ),
                   ),
                 IconButton(
+                  tooltip: _movieMuted || _movieVolume <= 0.01
+                      ? 'Mở tiếng phim'
+                      : 'Âm lượng phim (${(_movieVolume * 100).round()}%)',
+                  icon: Icon(
+                    _movieMuted || _movieVolume <= 0.01
+                        ? Icons.volume_off_rounded
+                        : (_movieVolume < 0.5
+                            ? Icons.volume_down_rounded
+                            : Icons.volume_up_rounded),
+                    color: _movieMuted || _movieVolume <= 0.01
+                        ? Colors.redAccent
+                        : (_showMovieVolumeBar ? Colors.amber : Colors.white),
+                    size: 20,
+                  ),
+                  onPressed: () {
+                    setState(() => _showMovieVolumeBar = !_showMovieVolumeBar);
+                    _schedulePortraitUiHide();
+                    if (isLandscape) _scheduleFullscreenUiHide();
+                  },
+                ),
+                IconButton(
                   tooltip: 'Chia sẻ phòng (Zalo / Link)',
                   icon: const Icon(Icons.share_rounded,
                       color: Colors.white, size: 20),
@@ -2507,6 +2534,67 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                   },
                 ),
               ],
+            ),
+          ),
+
+        // Thanh chỉnh âm lượng phim gọn nhẹ ngay trên Nét Lích Player
+        if (!_useEmbedFallback && showChrome && _showMovieVolumeBar)
+          Positioned(
+            top: 48,
+            right: 12,
+            child: Container(
+              width: 220,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xE614141F),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Row(
+                children: [
+                  GestureDetector(
+                    onTap: () {
+                      _toggleMovieMute();
+                      _schedulePortraitUiHide();
+                      if (isLandscape) _scheduleFullscreenUiHide();
+                    },
+                    child: Icon(
+                      _movieMuted || _movieVolume <= 0.01
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
+                      color: _movieMuted || _movieVolume <= 0.01
+                          ? Colors.redAccent
+                          : Colors.amber,
+                      size: 18,
+                    ),
+                  ),
+                  Expanded(
+                    child: SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 3,
+                        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                        overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+                      ),
+                      child: Slider(
+                        value: _movieMuted ? 0.0 : _movieVolume,
+                        min: 0.0,
+                        max: 1.0,
+                        activeColor: Colors.amber,
+                        inactiveColor: Colors.white24,
+                        onChanged: (val) {
+                          _applyMovieVolume(val);
+                          _schedulePortraitUiHide();
+                          if (isLandscape) _scheduleFullscreenUiHide();
+                        },
+                      ),
+                    ),
+                  ),
+                  Text(
+                    _movieMuted ? '0%' : '${(_movieVolume * 100).round()}%',
+                    style: const TextStyle(color: Colors.white70, fontSize: 11),
+                  ),
+                ],
+              ),
             ),
           ),
 
@@ -2619,7 +2707,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           ),
           // Hàng ngang Avatar tròn của Host & thành viên (đặt trên thanh công cụ)
           _buildVoiceAvatarsRow(),
-          // Thanh công cụ: Mic / Âm lượng / Chat / Members
+          // Thanh công cụ căn đều 3 mục: Mic / Chat / Members
           Container(
             color: kSurfaceColor,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -2628,28 +2716,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                 Expanded(
                   child: _buildMicButton(fullWidth: true),
                 ),
-                const SizedBox(width: 6),
-                IconButton(
-                  tooltip: 'Chỉnh âm lượng Phim & Voice',
-                  onPressed: _showAudioMixerSheet,
-                  style: IconButton.styleFrom(
-                    backgroundColor: kCardColor,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: const BorderSide(color: Colors.white12),
-                    ),
-                  ),
-                  icon: Icon(
-                    _movieMuted || _movieVolume <= 0.01
-                        ? Icons.volume_off_rounded
-                        : Icons.tune_rounded,
-                    color: _movieMuted || _movieVolume <= 0.01
-                        ? Colors.redAccent
-                        : Colors.white,
-                    size: 20,
-                  ),
-                ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 8),
                 Expanded(
                   child: _buildPortraitToolbarTab(
                     icon: Icons.chat_bubble_rounded,
@@ -2658,7 +2725,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                     onTap: () => setState(() => _activeTab = 0),
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 8),
                 Expanded(
                   child: _buildPortraitToolbarTab(
                     icon: Icons.people_alt_rounded,
@@ -2870,23 +2937,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                       _buildMicButton(),
                       const SizedBox(width: 4),
                       IconButton(
-                        tooltip: 'Âm lượng Phim & Voice',
-                        icon: Icon(
-                          _movieMuted || _movieVolume <= 0.01
-                              ? Icons.volume_off_rounded
-                              : Icons.tune_rounded,
-                          color: _movieMuted || _movieVolume <= 0.01
-                              ? Colors.redAccent
-                              : Colors.white,
-                          size: 20,
-                        ),
-                        onPressed: () {
-                          _scheduleFullscreenUiHide();
-                          _showAudioMixerSheet();
-                        },
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
                         tooltip: 'Thả cảm xúc',
                         icon: Icon(
                           Icons.emoji_emotions_outlined,
@@ -3016,6 +3066,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     );
   }
 
+  void _setMediaAudioRouting({bool resetMode = false}) {
+    _platformChannel.invokeMethod('setMediaAudioRouting', {
+      'resetMode': resetMode,
+    }).catchError((_) {});
+  }
+
   void _applyMovieVolume(double v) {
     final clamped = v.clamp(0.0, 1.0);
     setState(() {
@@ -3032,129 +3088,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     setState(() => _movieMuted = nextMuted);
     _webController?.runJavaScript(
       'if (window.wpVoice && window.wpVoice.setMovieMuted) window.wpVoice.setMovieMuted(${nextMuted ? 'true' : 'false'});',
-    );
-  }
-
-  void _applyVoiceVolume(double v) {
-    final clamped = v.clamp(0.0, 1.0);
-    setState(() => _voiceVolume = clamped);
-    _webController?.runJavaScript(
-      'if (window.wpVoice && window.wpVoice.setVoiceVolume) window.wpVoice.setVoiceVolume(${clamped.toStringAsFixed(2)});',
-    );
-  }
-
-  void _showAudioMixerSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: kSurfaceColor,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(18, 16, 18, 20),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Điều chỉnh âm lượng độc lập',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        IconButton(
-                          onPressed: () {
-                            _toggleMovieMute();
-                            setSheetState(() {});
-                          },
-                          icon: Icon(
-                            _movieMuted || _movieVolume <= 0.01
-                                ? Icons.volume_off_rounded
-                                : Icons.movie_rounded,
-                            color: _movieMuted || _movieVolume <= 0.01
-                                ? Colors.redAccent
-                                : Colors.amber,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        const Text(
-                          'Âm lượng Phim',
-                          style: TextStyle(color: Colors.white, fontSize: 13),
-                        ),
-                        const Spacer(),
-                        Text(
-                          _movieMuted ? 'Tắt tiếng' : '${(_movieVolume * 100).round()}%',
-                          style: const TextStyle(color: kGray, fontSize: 12),
-                        ),
-                      ],
-                    ),
-                    Slider(
-                      value: _movieMuted ? 0.0 : _movieVolume,
-                      min: 0.0,
-                      max: 1.0,
-                      activeColor: Colors.amber,
-                      inactiveColor: Colors.white24,
-                      onChanged: (val) {
-                        _applyMovieVolume(val);
-                        setSheetState(() {});
-                      },
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        IconButton(
-                          onPressed: () {
-                            _applyVoiceVolume(_voiceVolume > 0.01 ? 0.0 : 1.0);
-                            setSheetState(() {});
-                          },
-                          icon: Icon(
-                            _voiceVolume <= 0.01
-                                ? Icons.headset_off_rounded
-                                : Icons.headset_mic_rounded,
-                            color: _voiceVolume <= 0.01
-                                ? Colors.redAccent
-                                : const Color(0xFF4ADE80),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        const Text(
-                          'Âm lượng Voice Chat',
-                          style: TextStyle(color: Colors.white, fontSize: 13),
-                        ),
-                        const Spacer(),
-                        Text(
-                          _voiceVolume <= 0.01 ? 'Tắt' : '${(_voiceVolume * 100).round()}%',
-                          style: const TextStyle(color: kGray, fontSize: 12),
-                        ),
-                      ],
-                    ),
-                    Slider(
-                      value: _voiceVolume,
-                      min: 0.0,
-                      max: 1.0,
-                      activeColor: const Color(0xFF4ADE80),
-                      inactiveColor: Colors.white24,
-                      onChanged: (val) {
-                        _applyVoiceVolume(val);
-                        setSheetState(() {});
-                      },
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
     );
   }
 

@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.AudioManager
+import android.os.Bundle
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -19,8 +21,19 @@ class MainActivity: FlutterActivity() {
     private var initialDeepLink: String? = null
     private var pendingAudioPermissionResult: MethodChannel.Result? = null
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
+    }
+
+    override fun onResume() {
+        super.onResume()
+        volumeControlStream = AudioManager.STREAM_MUSIC
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         initialDeepLink = intent?.dataString
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         methodChannel = channel
@@ -52,6 +65,21 @@ class MainActivity: FlutterActivity() {
                     val isTvMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
                     val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
                     result.success(isTvMode || hasLeanback)
+                }
+                "setMediaAudioRouting" -> {
+                    volumeControlStream = AudioManager.STREAM_MUSIC
+                    val resetMode = call.argument<Boolean>("resetMode") ?: false
+                    try {
+                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                        if (audioManager != null) {
+                            if (resetMode) {
+                                audioManager.mode = AudioManager.MODE_NORMAL
+                            }
+                        }
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
                 }
                 "openCastSettings" -> {
                     var launched = false

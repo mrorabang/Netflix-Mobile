@@ -52,8 +52,9 @@ class _MainCardState extends State<MainCard> {
     final cardWidth = isTv ? 156.0 : 124.0;
     final cardHeight = isTv ? 226.0 : 180.0;
 
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: isTv ? 7 : 5),
+    return RepaintBoundary(
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: isTv ? 7 : 5),
       child: ScaleTap(
         pressedScale: 0.94,
         onFocusChanged: (focused) => setState(() => _isFocused = focused),
@@ -99,7 +100,7 @@ class _MainCardState extends State<MainCard> {
                     children: [
                       SmoothNetworkImage(
                         imageUrl: validImageUrl,
-                        cacheWidth: isTv ? 900 : 650,
+                        cacheWidth: isTv ? 420 : 320,
                       ),
                       const DecoratedBox(
                         decoration: BoxDecoration(
@@ -179,6 +180,7 @@ class _MainCardState extends State<MainCard> {
             ],
           ),
         ),
+      ),
       ),
     );
   }

@@ -399,10 +399,10 @@ class SmoothNetworkImage extends StatefulWidget {
     super.key,
     required this.imageUrl,
     this.fit = BoxFit.cover,
-    this.cacheWidth = 700,
+    this.cacheWidth = 360,
     this.borderRadius = 0,
     this.alignment = Alignment.center,
-    this.filterQuality = FilterQuality.medium,
+    this.filterQuality = FilterQuality.low,
   });
 
   @override
@@ -435,24 +435,10 @@ class _SmoothNetworkImageState extends State<SmoothNetworkImage> {
         alignment: widget.alignment,
         cacheWidth: widget.cacheWidth,
         filterQuality: widget.filterQuality,
+        gaplessPlayback: true,
         frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-          if (wasSynchronouslyLoaded) return child;
-          return AnimatedOpacity(
-            opacity: frame == null ? 0.0 : 1.0,
-            duration: const Duration(milliseconds: 240),
-            curve: Curves.easeOut,
-            child: child,
-          );
-        },
-        loadingBuilder: (context, child, loadingProgress) {
-          if (loadingProgress == null) return child;
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              const ShimmerBox(borderRadius: 0),
-              child,
-            ],
-          );
+          if (wasSynchronouslyLoaded || frame != null) return child;
+          return const ColoredBox(color: Color(0xFF1A1A22));
         },
         errorBuilder: (context, error, stackTrace) {
           if (!_useFallback && fallbackUrl != null && fallbackUrl != activeUrl) {
@@ -461,7 +447,7 @@ class _SmoothNetworkImageState extends State<SmoothNetworkImage> {
                 setState(() => _useFallback = true);
               }
             });
-            return const ShimmerBox(borderRadius: 0);
+            return const ColoredBox(color: Color(0xFF1A1A22));
           }
           return Container(
             color: const Color(0xFF18181E),
