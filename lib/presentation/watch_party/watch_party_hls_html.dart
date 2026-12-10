@@ -235,6 +235,9 @@ String buildWatchPartyHlsHtml({
       var speakTimer = null;
       var duckTimer = null;
       var isDucked = false;
+      var userMovieVolume = 1.0;
+      var userMovieMuted = false;
+      var voiceVolume = 1.0;
       var RTC_CFG = {
         iceCandidatePoolSize: 4,
         iceServers: $encodedIceServers
@@ -244,12 +247,44 @@ String buildWatchPartyHlsHtml({
         try {
           if (active) {
             if (duckTimer) { clearTimeout(duckTimer); duckTimer = null; }
-            if (!isDucked) { video.volume = 0.35; isDucked = true; }
+            if (!isDucked && !userMovieMuted && !video.muted && userMovieVolume > 0.35) {
+              video.volume = 0.35;
+              isDucked = true;
+            }
           } else if (isDucked) {
             duckTimer = setTimeout(function() {
-              try { video.volume = 1.0; isDucked = false; } catch (e) {}
+              try {
+                if (!userMovieMuted && !video.muted) {
+                  video.volume = userMovieVolume;
+                }
+                isDucked = false;
+              } catch (e) {}
             }, 1000);
           }
+        } catch (e) {}
+      }
+
+      function releaseLocalMic() {
+        try {
+          if (speakTimer) { clearInterval(speakTimer); speakTimer = null; }
+          if (audioCtx) {
+            try { audioCtx.close(); } catch (e) {}
+            audioCtx = null;
+          }
+          if (localStream) {
+            localStream.getTracks().forEach(function(t) { try { t.stop(); } catch (e) {} });
+            localStream = null;
+          }
+          Object.keys(peers).forEach(function(pid) {
+            var pc = peers[pid];
+            if (!pc) return;
+            pc.getSenders().forEach(function(s) {
+              if (s.track && s.track.kind === 'audio') {
+                s.replaceTrack(null).catch(function() {});
+              }
+            });
+          });
+          post('voice_speaking', { isSpeaking: false });
         } catch (e) {}
       }
 
@@ -387,6 +422,8 @@ String buildWatchPartyHlsHtml({
             remoteAudios[targetId] = el;
           }
           el.srcObject = rs;
+          el.volume = voiceVolume;
+          el.muted = voiceVolume <= 0.001;
           el.play().catch(function(err) {
             voiceLog('remote audio play blocked peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
           });
@@ -491,7 +528,10 @@ String buildWatchPartyHlsHtml({
                 var senders = pc.getSenders();
                 var addedTrack = false;
                 stream.getAudioTracks().forEach(function(track) {
-                  if (!senders.some(function(s) { return s.track && s.track.id === track.id; })) {
+                  var reusable = senders.find(function(s) { return s.track === null || (s.track && s.track.kind === 'audio'); });
+                  if (reusable) {
+                    reusable.replaceTrack(track).catch(function() {});
+                  } else {
                     pc.addTrack(track, stream);
                     addedTrack = true;
                   }
@@ -502,9 +542,47 @@ String buildWatchPartyHlsHtml({
                 }
               });
             });
-          } else if (localStream) {
-            localStream.getAudioTracks().forEach(function(t) { t.enabled = false; });
+          } else {
+            releaseLocalMic();
           }
+        },
+        setMovieVolume: function(vol) {
+          var v = Math.max(0, Math.min(1, Number(vol)));
+          if (!isFinite(v)) return;
+          userMovieVolume = v;
+          isDucked = false;
+          if (duckTimer) { clearTimeout(duckTimer); duckTimer = null; }
+          try {
+            video.volume = v;
+            if (v > 0.001 && userMovieMuted) {
+              userMovieMuted = false;
+              video.muted = false;
+            }
+          } catch (e) {}
+        },
+        setMovieMuted: function(muted) {
+          userMovieMuted = !!muted;
+          isDucked = false;
+          if (duckTimer) { clearTimeout(duckTimer); duckTimer = null; }
+          try {
+            video.muted = userMovieMuted;
+            if (!userMovieMuted) {
+              video.volume = userMovieVolume > 0 ? userMovieVolume : 1.0;
+            }
+          } catch (e) {}
+        },
+        setVoiceVolume: function(vol) {
+          var v = Math.max(0, Math.min(1, Number(vol)));
+          if (!isFinite(v)) return;
+          voiceVolume = v;
+          Object.keys(remoteAudios).forEach(function(pid) {
+            var el = remoteAudios[pid];
+            if (!el) return;
+            try {
+              el.volume = v;
+              el.muted = v <= 0.001;
+            } catch (e) {}
+          });
         },
         setAnySpeaking: function(speaking) {
           applyDucking(!!speaking);

@@ -50,6 +50,32 @@ class TopxxMoviePage {
   });
 }
 
+enum TopxxFilterKind { latest, genre, country }
+
+class TopxxTaxonomyItem {
+  final String code;
+  final String name;
+  final int moviesCount;
+  final TopxxFilterKind kind;
+
+  const TopxxTaxonomyItem({
+    required this.code,
+    required this.name,
+    required this.moviesCount,
+    required this.kind,
+  });
+}
+
+class TopxxTaxonomies {
+  final List<TopxxTaxonomyItem> genres;
+  final List<TopxxTaxonomyItem> countries;
+
+  const TopxxTaxonomies({
+    required this.genres,
+    required this.countries,
+  });
+}
+
 /// Client for Private 18+ movie API (defaults to https://topxx.vip/api/v1, dynamically synced via Admin Panel).
 class TopxxMovieService {
   static String baseUrl = 'https://topxx.vip/api/v1';
@@ -90,21 +116,104 @@ class TopxxMovieService {
     return result.items;
   }
 
+  static final Map<String, TopxxTaxonomies> _taxonomyCache = {};
+
+  static const List<TopxxTaxonomyItem> _fallbackCountries = [
+    TopxxTaxonomyItem(code: 'vietnam', name: 'Việt Nam', moviesCount: 0, kind: TopxxFilterKind.genre),
+    TopxxTaxonomyItem(code: 'jp', name: 'Nhật Bản', moviesCount: 0, kind: TopxxFilterKind.country),
+    TopxxTaxonomyItem(code: 'kr', name: 'Hàn Quốc', moviesCount: 0, kind: TopxxFilterKind.country),
+    TopxxTaxonomyItem(code: 'cn', name: 'Trung Quốc', moviesCount: 0, kind: TopxxFilterKind.country),
+    TopxxTaxonomyItem(code: 'us', name: 'Mỹ', moviesCount: 0, kind: TopxxFilterKind.country),
+  ];
+
+  static const List<TopxxTaxonomyItem> _fallbackGenres = [
+    TopxxTaxonomyItem(code: 'babe', name: 'Gái xinh', moviesCount: 0, kind: TopxxFilterKind.genre),
+    TopxxTaxonomyItem(code: 'pov', name: 'POV', moviesCount: 0, kind: TopxxFilterKind.genre),
+    TopxxTaxonomyItem(code: 'ai', name: 'AI', moviesCount: 0, kind: TopxxFilterKind.genre),
+    TopxxTaxonomyItem(code: '18-25', name: '18-25', moviesCount: 0, kind: TopxxFilterKind.genre),
+    TopxxTaxonomyItem(code: 'pornstar', name: 'Ngôi sao', moviesCount: 0, kind: TopxxFilterKind.genre),
+  ];
+
+  Future<TopxxTaxonomies> fetchTaxonomies() async {
+    final cached = _taxonomyCache[baseUrl];
+    if (cached != null) return cached;
+    try {
+      final results = await Future.wait([
+        _dio.get('$baseUrl/genres'),
+        _dio.get('$baseUrl/countries'),
+      ]);
+      List<TopxxTaxonomyItem> parseRows(dynamic rawResp, TopxxFilterKind kind) {
+        final body = _asMap(rawResp);
+        final rows = body?['data'];
+        if (rows is! List) return [];
+        final out = <TopxxTaxonomyItem>[];
+        for (final r in rows) {
+          final m = _asMap(r);
+          if (m == null) continue;
+          final code = (m['code'] ?? m['slug'] ?? '').toString().trim();
+          final count = (m['movies_count'] as num?)?.toInt() ?? 0;
+          if (code.isEmpty || count <= 0) continue;
+          final trans = (m['translations'] is List ? m['translations'] : m['trans']) as List? ?? const [];
+          String? viName;
+          String? enName;
+          for (final t in trans) {
+            final tm = _asMap(t);
+            if (tm == null) continue;
+            final n = (tm['name'] ?? '').toString().trim();
+            if (n.isEmpty) continue;
+            if (tm['locale'] == 'vi') {
+              viName = n;
+              break;
+            }
+            enName ??= n;
+          }
+          final name = viName ?? enName ?? (m['name'] ?? code).toString().trim();
+          if (name.isEmpty) continue;
+          out.add(TopxxTaxonomyItem(code: code, name: name, moviesCount: count, kind: kind));
+        }
+        out.sort((a, b) => b.moviesCount.compareTo(a.moviesCount));
+        return out;
+      }
+
+      final genres = parseRows(results[0].data, TopxxFilterKind.genre);
+      final countries = parseRows(results[1].data, TopxxFilterKind.country);
+      final finalRes = TopxxTaxonomies(
+        genres: genres.isNotEmpty ? genres : _fallbackGenres,
+        countries: countries.isNotEmpty ? countries : _fallbackCountries,
+      );
+      _taxonomyCache[baseUrl] = finalRes;
+      return finalRes;
+    } catch (_) {
+      return const TopxxTaxonomies(
+        genres: _fallbackGenres,
+        countries: _fallbackCountries,
+      );
+    }
+  }
+
   Future<TopxxMoviePage> fetchMoviesPage(
     String query, {
     int page = 1,
     int perPage = 20,
+    TopxxFilterKind filterKind = TopxxFilterKind.latest,
+    String filterCode = '',
   }) async {
     final trimmed = query.trim();
     final safePage = page < 1 ? 1 : page;
     final String url;
-    if (trimmed.isEmpty) {
-      url = '$baseUrl/movies/latest?page=$safePage&per_page=$perPage';
-    } else {
+    if (trimmed.isNotEmpty) {
       final safeQuery =
           trimmed.length > 100 ? trimmed.substring(0, 100) : trimmed;
       url =
           '$baseUrl/movies/search?q=${Uri.encodeQueryComponent(safeQuery)}&locale=vi&page=$safePage&per_page=$perPage';
+    } else if (filterKind == TopxxFilterKind.genre && filterCode.trim().isNotEmpty) {
+      url =
+          '$baseUrl/genres/${Uri.encodeComponent(filterCode.trim())}/movies?page=$safePage&per_page=$perPage';
+    } else if (filterKind == TopxxFilterKind.country && filterCode.trim().isNotEmpty) {
+      url =
+          '$baseUrl/countries/${Uri.encodeComponent(filterCode.trim())}/movies?page=$safePage&per_page=$perPage';
+    } else {
+      url = '$baseUrl/movies/latest?page=$safePage&per_page=$perPage';
     }
 
     final resp = await _dio.get(url);
