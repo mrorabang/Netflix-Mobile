@@ -50,7 +50,8 @@ class ScreenWatchPartyRoom extends StatefulWidget {
   State<ScreenWatchPartyRoom> createState() => _ScreenWatchPartyRoomState();
 }
 
-class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
+class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
+    with WidgetsBindingObserver {
   final _service = WatchPartyService.instance;
   static const _platformChannel = MethodChannel('com.example.netflix_clone/cast');
   final _chatController = TextEditingController();
@@ -106,6 +107,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _room = widget.initialRoom;
     _lastStateVersion = _room.stateVersion;
     _lastSyncedSavedTime = _room.projectedCurrentTime ?? _room.savedTime;
@@ -132,7 +134,15 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) {
+      _service.leaveRoom(_room.roomId);
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _setMediaAudioRouting(resetMode: true);
     _heartbeatTimer?.cancel();
     _driftTimer?.cancel();
@@ -801,9 +811,20 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
     _subs.add(_service.hostMigratedStream.listen((ev) {
       if (!mounted || ev.roomId != _room.roomId) return;
+      final becameHost = ev.newHostId == _myUserId && _room.hostId != _myUserId;
       setState(() {
         _room = _room.copyWith(hostId: ev.newHostId, hostName: ev.newHostName);
       });
+      if (becameHost) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Bạn đã trở thành chủ phòng mới!'),
+            backgroundColor: Color(0xFF16A34A),
+            behavior: SnackBarBehavior.floating,
+            duration: Duration(seconds: 3),
+          ),
+        );
+      }
     }));
 
     _subs.add(_service.newMessageStream.listen((msg) {
