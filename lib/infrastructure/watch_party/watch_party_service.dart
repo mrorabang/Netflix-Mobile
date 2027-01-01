@@ -78,7 +78,10 @@ class WatchPartyService {
   final _userLeftController = StreamController<String>.broadcast();
   final _voiceSignalController =
       StreamController<Map<String, dynamic>>.broadcast();
-  final _voicePeerDisconnectController = StreamController<String>.broadcast();
+  final _voicePeerDisconnectController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _roomVisibilityChangedController =
+      StreamController<RoomVisibilityChangedEvent>.broadcast();
   final _banController = StreamController<DeviceBanInfo?>.broadcast();
   DeviceBanInfo? _currentBan;
   bool _isTvDevice = false;
@@ -159,8 +162,10 @@ class WatchPartyService {
   Stream<String> get userLeftStream => _userLeftController.stream;
   Stream<Map<String, dynamic>> get voiceSignalStream =>
       _voiceSignalController.stream;
-  Stream<String> get voicePeerDisconnectStream =>
+  Stream<Map<String, dynamic>> get voicePeerDisconnectStream =>
       _voicePeerDisconnectController.stream;
+  Stream<RoomVisibilityChangedEvent> get roomVisibilityChangedStream =>
+      _roomVisibilityChangedController.stream;
 
   /// Returns a stable userId persisted for this device.
   String getOrCreateUserId() {
@@ -474,8 +479,28 @@ class WatchPartyService {
 
     socket.on('VOICE_PEER_DISCONNECT', (data) {
       if (data is Map) {
-        final uid = (data['userId'] ?? '').toString();
-        if (uid.isNotEmpty) _voicePeerDisconnectController.add(uid);
+        final map = Map<String, dynamic>.from(data);
+        final uid = (map['userId'] ?? '').toString();
+        if (uid.isNotEmpty) {
+          _voicePeerDisconnectController.add({
+            'userId': uid,
+            'reason': (map['reason'] ?? '').toString(),
+          });
+        }
+      }
+    });
+
+    socket.on('ROOM_VISIBILITY_CHANGED', (data) {
+      if (data is Map) {
+        final ev = RoomVisibilityChangedEvent.fromJson(
+          Map<String, dynamic>.from(data),
+        );
+        if (!ev.isPrivate &&
+            _activeRoomId != null &&
+            ev.roomId.toUpperCase() == _activeRoomId!.toUpperCase()) {
+          _activeRoomPasscode = null;
+        }
+        _roomVisibilityChangedController.add(ev);
       }
     });
 
@@ -663,6 +688,51 @@ class WatchPartyService {
       'targetUserId': targetUserId,
       'action': action,
     });
+  }
+
+  /// Returns `null` on success, or an error message string on failure.
+  Future<String?> emitHostUpdateVisibility({
+    required String roomId,
+    required String visibility,
+    String? passcode,
+  }) async {
+    final socket = _socket;
+    if (socket == null || !socket.connected) {
+      return 'Chưa kết nối tới máy chủ Watch Party.';
+    }
+    final completer = Completer<String?>();
+    final payload = {
+      'roomId': roomId,
+      'visibility': visibility,
+      if (visibility == 'PRIVATE' && passcode != null && passcode.isNotEmpty)
+        'passcode': passcode,
+    };
+    socket.emitWithAck(
+      'HOST_UPDATE_VISIBILITY',
+      payload,
+      ack: (res) {
+        if (completer.isCompleted) return;
+        if (res is Map && res['error'] is Map) {
+          final errMsg = (res['error']['message'] ??
+                  'Không thể cập nhật chế độ phòng.')
+              .toString();
+          completer.complete(errMsg);
+          return;
+        }
+        if (_activeRoomId != null &&
+            _activeRoomId!.toUpperCase() == roomId.toUpperCase()) {
+          _activeRoomPasscode =
+              (visibility == 'PRIVATE' && passcode != null && passcode.isNotEmpty)
+                  ? passcode
+                  : null;
+        }
+        completer.complete(null);
+      },
+    );
+    return completer.future.timeout(
+      const Duration(seconds: 6),
+      onTimeout: () => 'Hết thời gian chờ phản hồi từ máy chủ.',
+    );
   }
 
   void emitChatMessage({

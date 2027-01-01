@@ -207,6 +207,7 @@ class WatchPartyRoom {
   final int maxMembers;
   final int memberCount;
   final List<WatchPartyMember> members;
+  final bool isReconnect;
 
   const WatchPartyRoom({
     required this.roomId,
@@ -228,6 +229,7 @@ class WatchPartyRoom {
     this.maxMembers = 5,
     this.memberCount = 0,
     this.members = const [],
+    this.isReconnect = false,
   });
 
   bool get isFull => effectiveMemberCount >= maxMembers;
@@ -286,6 +288,7 @@ class WatchPartyRoom {
         fallback: parsedMembers.length,
       ),
       members: parsedMembers,
+      isReconnect: json['isReconnect'] == true,
     );
   }
 
@@ -309,6 +312,7 @@ class WatchPartyRoom {
     int? maxMembers,
     int? memberCount,
     List<WatchPartyMember>? members,
+    bool? isReconnect,
   }) {
     return WatchPartyRoom(
       roomId: roomId ?? this.roomId,
@@ -330,6 +334,33 @@ class WatchPartyRoom {
       maxMembers: maxMembers ?? this.maxMembers,
       memberCount: memberCount ?? this.memberCount,
       members: members ?? this.members,
+      isReconnect: isReconnect ?? this.isReconnect,
+    );
+  }
+}
+
+class RoomVisibilityChangedEvent {
+  final String roomId;
+  final String visibility;
+  final bool requiresPasscode;
+  final int stateVersion;
+
+  const RoomVisibilityChangedEvent({
+    required this.roomId,
+    required this.visibility,
+    required this.requiresPasscode,
+    this.stateVersion = 0,
+  });
+
+  bool get isPrivate => visibility.toUpperCase() == 'PRIVATE' || requiresPasscode;
+
+  factory RoomVisibilityChangedEvent.fromJson(Map<String, dynamic> json) {
+    final vis = (json['visibility'] ?? 'PUBLIC').toString().toUpperCase();
+    return RoomVisibilityChangedEvent(
+      roomId: (json['roomId'] ?? '').toString(),
+      visibility: vis,
+      requiresPasscode: json['requiresPasscode'] == true || vis == 'PRIVATE',
+      stateVersion: _asInt(json['stateVersion']),
     );
   }
 }

@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:netflix_clone/core/colors/colors.dart';
+import 'package:netflix_clone/core/remote_config/remote_config_service.dart';
 import 'package:netflix_clone/core/watch_party/watch_party_config.dart';
 import 'package:netflix_clone/domain/core/di/injectable.dart';
 import 'package:netflix_clone/domain/description/description_service.dart';
@@ -116,6 +117,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _lastSyncedPlaying = _room.isPlaying;
 
     _syncLocalForceMuteFromRoom();
+    if (_room.isPrivate) {
+      RemoteConfigService.syncPrivateAdultApiForRoom(_room.roomId);
+    }
     _setMediaAudioRouting(resetMode: true);
     _initVideoForRoom(_room, isLateJoin: true);
     _bindSocketStreams();
@@ -556,11 +560,41 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
 
     _subs.add(_service.roomStateStream.listen((room) {
       if (!mounted || room.roomId != _room.roomId) return;
+      final isReconnect = room.isReconnect;
       setState(() {
         _room = room;
         _syncLocalForceMuteFromRoom();
       });
-      _syncVoicePeersToWebView();
+      if (room.isPrivate) {
+        RemoteConfigService.syncPrivateAdultApiForRoom(room.roomId);
+      }
+      if (isReconnect && _webController != null && !_useEmbedFallback) {
+        _webController!.runJavaScript(
+          'if (window.wpVoice && window.wpVoice.resetAllPeers) window.wpVoice.resetAllPeers();',
+        );
+        // Trễ 350ms để các peer khác kịp xử lý VOICE_PEER_DISCONNECT trước khi nhận OFFER mới
+        Future.delayed(const Duration(milliseconds: 350), () {
+          if (mounted) _syncVoicePeersToWebView();
+        });
+      } else {
+        _syncVoicePeersToWebView();
+      }
+    }));
+
+    _subs.add(_service.roomVisibilityChangedStream.listen((ev) {
+      if (!mounted || ev.roomId.toUpperCase() != _room.roomId.toUpperCase()) {
+        return;
+      }
+      setState(() {
+        _room = _room.copyWith(
+          visibility: ev.visibility,
+          requiresPasscode: ev.requiresPasscode,
+          stateVersion: ev.stateVersion > 0 ? ev.stateVersion : _room.stateVersion + 1,
+        );
+      });
+      if (ev.isPrivate) {
+        RemoteConfigService.syncPrivateAdultApiForRoom(_room.roomId);
+      }
     }));
 
     _subs.add(_service.syncPlayerStream.listen((ev) async {
@@ -594,8 +628,20 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _subs.add(_service.movieChangedStream.listen((ev) {
       if (!mounted || ev.roomId.toUpperCase() != _room.roomId.toUpperCase()) return;
       final directUrl = _extractDirectStreamUrl(ev.streamUrl, ev.streamUrl);
+      final playableUrl = directUrl.isNotEmpty
+          ? directUrl
+          : WatchPartyConfig.fallbackSampleStreamUrl;
+      final lower = playableUrl.toLowerCase();
+      final isDirectStream = !lower.contains('player.phimapi.com') &&
+          !lower.contains('?url=') &&
+          (lower.contains('.m3u8') || lower.contains('.mp4'));
+      final canHotSwapSource = _webController != null &&
+          _isVoiceBridgeReady &&
+          !_useEmbedFallback &&
+          isDirectStream;
+
       setState(() {
-        _useEmbedFallback = false;
+        _useEmbedFallback = !isDirectStream;
         _room = _room.copyWith(
           movieId: ev.newMovieId,
           episodeId: ev.episodeId,
@@ -607,7 +653,26 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           isPlaying: ev.isPlaying,
         );
       });
-      _initVideoForRoom(_room, isLateJoin: false);
+
+      if (canHotSwapSource) {
+        // Đổi nguồn phim trực tiếp trong WebView hiện tại để KHÔNG làm đứt WebRTC Voice Chat!
+        _lastSyncedSavedTime = ev.savedTime;
+        _lastSyncedUpdatedAt = _service.serverNowMs;
+        _lastSyncedPlaying = ev.isPlaying;
+        _lastHardSeekAt = DateTime.now();
+        setState(() {
+          _playerCurrentSec = ev.savedTime;
+          _playerDurationSec = 0.0;
+          _playerIsPlaying = ev.isPlaying;
+          _playerIsBuffering = true;
+          _videoError = null;
+        });
+        _webController!.runJavaScript(
+          'if (window.wpPlayer) window.wpPlayer.loadSource(${jsonEncode(playableUrl)}, ${ev.savedTime}, ${ev.isPlaying ? 'true' : 'false'});',
+        );
+      } else {
+        _initVideoForRoom(_room, isLateJoin: false);
+      }
     }));
 
     _subs.add(_service.userJoinedStream.listen((member) {
@@ -647,10 +712,13 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       );
     }));
 
-    _subs.add(_service.voicePeerDisconnectStream.listen((uid) {
+    _subs.add(_service.voicePeerDisconnectStream.listen((payload) {
       if (!mounted || _webController == null || _useEmbedFallback) return;
+      final uid = (payload['userId'] ?? '').toString();
+      final reason = (payload['reason'] ?? '').toString();
+      if (uid.isEmpty) return;
       _webController!.runJavaScript(
-        'if (window.wpVoice) window.wpVoice.disconnectPeer(${jsonEncode(uid)});',
+        'if (window.wpVoice && window.wpVoice.handlePeerDisconnect) window.wpVoice.handlePeerDisconnect(${jsonEncode(uid)}, ${jsonEncode(reason)}); else if (window.wpVoice) window.wpVoice.disconnectPeer(${jsonEncode(uid)});',
       );
     }));
 
@@ -658,6 +726,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       if (!mounted || (ev.roomId.isNotEmpty && ev.roomId != _room.roomId)) {
         return;
       }
+      bool anySpeaking = false;
       setState(() {
         final updated = _room.members.map((m) {
           if (m.userId != ev.userId) return m;
@@ -667,6 +736,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             isSpeaking: ev.isSpeaking,
           );
         }).toList();
+        anySpeaking = updated.any((m) => m.isSpeaking && !m.isMuted && !m.isForceMuted);
         _room = _room.copyWith(members: updated);
         if (ev.userId == _myUserId) {
           _isForceMuted = ev.isForceMuted;
@@ -678,6 +748,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
           }
         }
       });
+      _webController?.runJavaScript(
+        'if (window.wpVoice && window.wpVoice.setAnySpeaking) window.wpVoice.setAnySpeaking(${anySpeaking ? 'true' : 'false'});',
+      );
     }));
 
     _subs.add(_service.moderationAppliedStream.listen((ev) {
@@ -2107,6 +2180,427 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     );
   }
 
+  String _formatDuration(double sec) {
+    if (!sec.isFinite || sec < 0) return '00:00';
+    final total = sec.floor();
+    final h = total ~/ 3600;
+    final m = (total % 3600) ~/ 60;
+    final s = total % 60;
+    if (h > 0) {
+      return '$h:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+    }
+    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+
+  void _toggleFullscreen(bool isLandscape) {
+    setState(() => _showMovieVolumeBar = false);
+    if (isLandscape) {
+      _fullscreenUiHideTimer?.cancel();
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      SystemChrome.setPreferredOrientations(
+        const [DeviceOrientation.portraitUp],
+      );
+      _setPortraitUiVisible(true);
+    } else {
+      _portraitUiHideTimer?.cancel();
+      SystemChrome.setEnabledSystemUIMode(
+        SystemUiMode.immersiveSticky,
+      );
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      _setFullscreenUiVisible(true);
+    }
+  }
+
+  Future<void> _showRoomSettingsSheet() async {
+    _schedulePortraitUiHide();
+    if (_showFullscreenUi) _scheduleFullscreenUiHide();
+
+    final pinController = TextEditingController();
+    bool showPinInput = false;
+    bool isUpdatingVisibility = false;
+    String? pinError;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: kSurfaceColor,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final isPrivate = _room.isPrivate;
+          final currentPin = _service.activeRoomPasscode;
+          final media = MediaQuery.of(ctx);
+
+          return Padding(
+            padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Icon(Icons.settings_rounded,
+                          color: Colors.amber, size: 22),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Cài đặt phòng',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: isPrivate
+                              ? const Color(0x33EC4899)
+                              : const Color(0x3322C55E),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: isPrivate
+                                ? const Color(0xFFEC4899)
+                                : const Color(0xFF22C55E),
+                          ),
+                        ),
+                        child: Text(
+                          isPrivate ? 'Riêng tư • 18+ Mở' : 'Công khai',
+                          style: TextStyle(
+                            color: isPrivate
+                                ? const Color(0xFFF472B6)
+                                : const Color(0xFF4ADE80),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'CHẾ ĐỘ PHÒNG',
+                    style: TextStyle(
+                      color: kGray,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  if (_isHost) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _buildMovieSourceChip(
+                            label: 'Công khai',
+                            icon: Icons.public_rounded,
+                            selected: !isPrivate,
+                            onTap: () async {
+                              if (!isPrivate || isUpdatingVisibility) return;
+                              // Private -> Public: không cần mật khẩu
+                              setModalState(() {
+                                isUpdatingVisibility = true;
+                                pinError = null;
+                              });
+                              final errMsg =
+                                  await _service.emitHostUpdateVisibility(
+                                roomId: _room.roomId,
+                                visibility: 'PUBLIC',
+                              );
+                              if (!mounted) return;
+                              if (errMsg != null) {
+                                setModalState(() {
+                                  isUpdatingVisibility = false;
+                                  pinError = errMsg;
+                                });
+                                return;
+                              }
+                              setState(() {
+                                _room = _room.copyWith(
+                                  visibility: 'PUBLIC',
+                                  requiresPasscode: false,
+                                );
+                              });
+                              setModalState(() {
+                                isUpdatingVisibility = false;
+                                showPinInput = false;
+                                pinError = null;
+                              });
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                      'Đã chuyển phòng sang Công khai.'),
+                                  backgroundColor: Color(0xFF16A34A),
+                                  behavior: SnackBarBehavior.floating,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: _buildMovieSourceChip(
+                            label: 'Riêng tư (18+)',
+                            icon: Icons.lock_rounded,
+                            selected: isPrivate,
+                            isAdultAccent: true,
+                            onTap: () {
+                              // Public -> Private (hoặc đổi PIN): yêu cầu cài mật khẩu 4 số
+                              setModalState(() {
+                                showPinInput = true;
+                                pinError = null;
+                              });
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (isPrivate &&
+                        currentPin != null &&
+                        currentPin.isNotEmpty &&
+                        !showPinInput) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0x1FF59E0B),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0x55F59E0B)),
+                        ),
+                        child: Text(
+                          'Mã PIN hiện tại: $currentPin (bấm "Riêng tư" để đổi mật khẩu)',
+                          style: const TextStyle(
+                            color: Colors.amber,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (showPinInput) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: kCardColor,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Cài mật khẩu 4 chữ số (mở đồng bộ kho phim 18+):',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: TextField(
+                                    controller: pinController,
+                                    keyboardType: TextInputType.number,
+                                    obscureText: true,
+                                    maxLength: 4,
+                                    inputFormatters: [
+                                      FilteringTextInputFormatter.digitsOnly,
+                                    ],
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 15,
+                                      letterSpacing: 4,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                    decoration: InputDecoration(
+                                      counterText: '',
+                                      hintText: 'VD: 1234',
+                                      hintStyle: const TextStyle(
+                                        color: kGray,
+                                        letterSpacing: 1,
+                                      ),
+                                      filled: true,
+                                      fillColor: Colors.black38,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 10,
+                                      ),
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                        borderSide: BorderSide.none,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                ElevatedButton(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: const Color(0xFFDB2777),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 16, vertical: 12),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                  ),
+                                  onPressed: isUpdatingVisibility
+                                      ? null
+                                      : () async {
+                                          final pin = pinController.text.trim();
+                                          if (!RegExp(r'^\d{4}$')
+                                              .hasMatch(pin)) {
+                                            setModalState(() {
+                                              pinError =
+                                                  'Mật khẩu phải gồm đúng 4 chữ số.';
+                                            });
+                                            return;
+                                          }
+                                          setModalState(() {
+                                            isUpdatingVisibility = true;
+                                            pinError = null;
+                                          });
+                                          final errMsg = await _service
+                                              .emitHostUpdateVisibility(
+                                            roomId: _room.roomId,
+                                            visibility: 'PRIVATE',
+                                            passcode: pin,
+                                          );
+                                          if (!mounted) return;
+                                          if (errMsg != null) {
+                                            setModalState(() {
+                                              isUpdatingVisibility = false;
+                                              pinError = errMsg;
+                                            });
+                                            return;
+                                          }
+                                          setState(() {
+                                            _room = _room.copyWith(
+                                              visibility: 'PRIVATE',
+                                              requiresPasscode: true,
+                                            );
+                                          });
+                                          // Đồng bộ kho phim 18+ SAU KHI server đã xác nhận PRIVATE
+                                          await RemoteConfigService
+                                              .syncPrivateAdultApiForRoom(
+                                                  _room.roomId);
+                                          if (!mounted) return;
+                                          setModalState(() {
+                                            isUpdatingVisibility = false;
+                                            showPinInput = false;
+                                            pinError = null;
+                                          });
+                                          pinController.clear();
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                  'Đã chuyển sang phòng Riêng tư (PIN: $pin) & bật kho phim 18+.'),
+                                              backgroundColor:
+                                                  const Color(0xFFDB2777),
+                                              behavior:
+                                                  SnackBarBehavior.floating,
+                                            ),
+                                          );
+                                        },
+                                  child: Text(
+                                    isUpdatingVisibility
+                                        ? 'Đang lưu...'
+                                        : 'Xác nhận',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (pinError != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        pinError!,
+                        style: const TextStyle(
+                          color: Colors.redAccent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ] else
+                    const Text(
+                      'Chỉ Chủ phòng mới có thể chuyển đổi chế độ Công khai / Riêng tư.',
+                      style: TextStyle(color: kGray, fontSize: 12.5),
+                    ),
+                  if (_isHost) ...[
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: kNetflixRed,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _showChangeMovieDialog();
+                        },
+                        icon: const Icon(Icons.movie_filter_rounded,
+                            color: Colors.white, size: 18),
+                        label: Text(
+                          isPrivate
+                              ? 'Đổi phim / Đổi tập (có Phim 18+)'
+                              : 'Đổi phim / Đổi tập',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    pinController.dispose();
+  }
+
   Future<void> _shareRoom() async {
     _schedulePortraitUiHide();
     if (_showFullscreenUi) _scheduleFullscreenUiHide();
@@ -2416,32 +2910,58 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             ),
           ),
 
-        // Top Bar Overlay
+        // Top Bar Overlay: CHỈ giữ nút Back + Thông tin phòng bên trái, và 1 nút Share + 1 nút Setting bên phải
         if (showChrome)
           Positioned(
-            top: 8,
-            left: 10,
-            right: 10,
+            top: 6,
+            left: 6,
+            right: 6,
             child: Row(
               children: [
                 IconButton(
                   icon: const Icon(Icons.arrow_back_ios_new_rounded,
-                      color: Colors.white),
+                      color: Colors.white, size: 20),
                   onPressed: _leaveRoom,
                 ),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        _room.roomName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 14,
-                        ),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              _room.roomName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: _room.isPrivate
+                                  ? const Color(0x55EC4899)
+                                  : const Color(0x4422C55E),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Icon(
+                              _room.isPrivate
+                                  ? Icons.lock_rounded
+                                  : Icons.public_rounded,
+                              size: 10,
+                              color: _room.isPrivate
+                                  ? const Color(0xFFF9A8D4)
+                                  : const Color(0xFF86EFAC),
+                            ),
+                          ),
+                        ],
                       ),
                       Text(
                         '${_room.movieTitle} • #${_room.roomId}',
@@ -2464,87 +2984,29 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                     ),
                   ),
                 IconButton(
-                  tooltip: _movieMuted || _movieVolume <= 0.01
-                      ? 'Mở tiếng phim'
-                      : 'Âm lượng phim (${(_movieVolume * 100).round()}%)',
-                  icon: Icon(
-                    _movieMuted || _movieVolume <= 0.01
-                        ? Icons.volume_off_rounded
-                        : (_movieVolume < 0.5
-                            ? Icons.volume_down_rounded
-                            : Icons.volume_up_rounded),
-                    color: _movieMuted || _movieVolume <= 0.01
-                        ? Colors.redAccent
-                        : (_showMovieVolumeBar ? Colors.amber : Colors.white),
-                    size: 20,
-                  ),
-                  onPressed: () {
-                    setState(() => _showMovieVolumeBar = !_showMovieVolumeBar);
-                    _schedulePortraitUiHide();
-                    if (isLandscape) _scheduleFullscreenUiHide();
-                  },
-                ),
-                IconButton(
                   tooltip: 'Chia sẻ phòng (Zalo / Link)',
                   icon: const Icon(Icons.share_rounded,
                       color: Colors.white, size: 20),
                   onPressed: _shareRoom,
                 ),
-                if (_isHost)
-                  IconButton(
-                    tooltip: 'Đổi phim',
-                    icon: const Icon(Icons.movie_filter_rounded,
-                        color: Colors.white),
-                    onPressed: _showChangeMovieDialog,
-                  ),
-                if (isLandscape)
-                  IconButton(
-                    tooltip: 'Ẩn các nút điều khiển',
-                    icon: const Icon(Icons.visibility_off_rounded,
-                        color: Colors.white70, size: 20),
-                    onPressed: () => _setFullscreenUiVisible(false),
-                  ),
                 IconButton(
-                  tooltip: isLandscape ? 'Thu nhỏ' : 'Toàn màn hình',
-                  icon: Icon(
-                    isLandscape
-                        ? Icons.fullscreen_exit_rounded
-                        : Icons.fullscreen_rounded,
-                    color: Colors.white,
-                  ),
-                  onPressed: () {
-                    if (isLandscape) {
-                      _fullscreenUiHideTimer?.cancel();
-                      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-                      SystemChrome.setPreferredOrientations(
-                        const [DeviceOrientation.portraitUp],
-                      );
-                      _setPortraitUiVisible(true);
-                    } else {
-                      _portraitUiHideTimer?.cancel();
-                      SystemChrome.setEnabledSystemUIMode(
-                        SystemUiMode.immersiveSticky,
-                      );
-                      SystemChrome.setPreferredOrientations(const [
-                        DeviceOrientation.landscapeLeft,
-                        DeviceOrientation.landscapeRight,
-                      ]);
-                      _setFullscreenUiVisible(true);
-                    }
-                  },
+                  tooltip: 'Cài đặt phòng',
+                  icon: const Icon(Icons.settings_rounded,
+                      color: Colors.white, size: 21),
+                  onPressed: _showRoomSettingsSheet,
                 ),
               ],
             ),
           ),
 
-        // Thanh chỉnh âm lượng phim gọn nhẹ ngay trên Nét Lích Player
+        // Thanh chỉnh âm lượng phim bật lên ngay trên thanh player dưới đáy (tránh đè Floating Pill khi ngang)
         if (!_useEmbedFallback && showChrome && _showMovieVolumeBar)
           Positioned(
-            top: 48,
+            bottom: isLandscape ? 124 : 62,
             right: 12,
             child: Container(
-              width: 220,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              width: 210,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
               decoration: BoxDecoration(
                 color: const Color(0xE614141F),
                 borderRadius: BorderRadius.circular(14),
@@ -2598,99 +3060,198 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             ),
           ),
 
-        // Bottom Video Controls (Host vs Locked Viewer)
-        if (!_useEmbedFallback && showChrome)
+        // Bottom Player Controls (hiển thị phút coi + âm thanh + phóng lớn màn hình, áp dụng cả Fullscreen & Thường)
+        if (showChrome)
           Positioned(
-            left: 10,
-            right: 10,
+            left: 8,
+            right: 8,
             bottom: 6,
-            child: _isHost
-                ? _buildHostControls()
-                : Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.lock_clock_rounded,
-                            size: 14, color: Colors.white70),
-                        SizedBox(width: 6),
-                        Text(
-                          'Chủ phòng đang điều khiển phát',
-                          style: TextStyle(color: Colors.white70, fontSize: 11.5),
+            child: _useEmbedFallback
+                ? Align(
+                    alignment: Alignment.centerRight,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: IconButton(
+                        tooltip: isLandscape ? 'Thu nhỏ' : 'Toàn màn hình',
+                        icon: Icon(
+                          isLandscape
+                              ? Icons.fullscreen_exit_rounded
+                              : Icons.fullscreen_rounded,
+                          color: Colors.white,
+                          size: 21,
                         ),
-                      ],
+                        onPressed: () => _toggleFullscreen(isLandscape),
+                      ),
                     ),
-                  ),
+                  )
+                : _buildBottomPlayerBar(isLandscape: isLandscape),
           ),
       ],
     );
   }
 
-  Widget _buildHostControls() {
+  Widget _buildBottomPlayerBar({required bool isLandscape}) {
     final pos = _playerCurrentSec;
     final dur = _playerDurationSec;
+    final timeLabel = dur > 0
+        ? '${_formatDuration(pos)} / ${_formatDuration(dur)}'
+        : _formatDuration(pos);
+
     void bumpHideTimers() {
       _schedulePortraitUiHide();
       if (_showFullscreenUi) _scheduleFullscreenUiHide();
     }
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      padding: const EdgeInsets.fromLTRB(8, 2, 6, 4),
       decoration: BoxDecoration(
-        color: Colors.black54,
-        borderRadius: BorderRadius.circular(10),
+        color: Colors.black.withValues(alpha: 0.62),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white10),
       ),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          IconButton(
-            icon: Icon(
-              _playerIsPlaying
-                  ? Icons.pause_rounded
-                  : Icons.play_arrow_rounded,
-              color: Colors.white,
-            ),
-            onPressed: () {
-              bumpHideTimers();
-              _togglePlayPause();
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.replay_10_rounded,
-                color: Colors.white, size: 20),
-            onPressed: () {
-              bumpHideTimers();
-              _seekToSeconds(pos - 10);
-            },
-          ),
-          Expanded(
-            child: Slider(
-              value: dur > 0 ? pos.clamp(0.0, dur) : 0.0,
-              min: 0.0,
-              max: dur > 0 ? dur : 1.0,
-              activeColor: kNetflixRed,
-              inactiveColor: Colors.white24,
-              onChangeEnd: (v) {
-                bumpHideTimers();
-                _seekToSeconds(v);
-              },
-              onChanged: (v) {
-                bumpHideTimers();
-                setState(() => _playerCurrentSec = v);
-              },
+          // Thanh tiến trình (Host tua được, Viewer xem tiến trình đồng bộ)
+          SizedBox(
+            height: 20,
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 2.5,
+                thumbShape: RoundSliderThumbShape(
+                  enabledThumbRadius: _isHost ? 5.5 : 0.0,
+                ),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 11),
+                disabledActiveTrackColor: kNetflixRed.withValues(alpha: 0.85),
+                disabledInactiveTrackColor: Colors.white24,
+              ),
+              child: Slider(
+                value: dur > 0 ? pos.clamp(0.0, dur) : 0.0,
+                min: 0.0,
+                max: dur > 0 ? dur : 1.0,
+                activeColor: kNetflixRed,
+                inactiveColor: Colors.white24,
+                onChangeEnd: _isHost
+                    ? (v) {
+                        bumpHideTimers();
+                        _seekToSeconds(v);
+                      }
+                    : null,
+                onChanged: _isHost
+                    ? (v) {
+                        bumpHideTimers();
+                        setState(() => _playerCurrentSec = v);
+                      }
+                    : null,
+              ),
             ),
           ),
-          IconButton(
-            icon: const Icon(Icons.forward_10_rounded,
-                color: Colors.white, size: 20),
-            onPressed: () {
-              bumpHideTimers();
-              _seekToSeconds(pos + 10);
-            },
+          // Hàng nút điều khiển: Play/Tua (Host) + Phút coi + Âm thanh + Toàn màn hình
+          Row(
+            children: [
+              if (_isHost) ...[
+                InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () {
+                    bumpHideTimers();
+                    _togglePlayPause();
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      _playerIsPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: 22,
+                    ),
+                  ),
+                ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () {
+                    bumpHideTimers();
+                    _seekToSeconds(pos - 10);
+                  },
+                  child: const Padding(
+                    padding: EdgeInsets.all(4),
+                    child: Icon(Icons.replay_10_rounded,
+                        color: Colors.white, size: 19),
+                  ),
+                ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () {
+                    bumpHideTimers();
+                    _seekToSeconds(pos + 10);
+                  },
+                  child: const Padding(
+                    padding: EdgeInsets.all(4),
+                    child: Icon(Icons.forward_10_rounded,
+                        color: Colors.white, size: 19),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ] else ...[
+                const Icon(Icons.lock_clock_rounded,
+                    size: 13, color: Colors.white60),
+                const SizedBox(width: 5),
+              ],
+              // Hiển thị phút coi trên player
+              Expanded(
+                child: Text(
+                  timeLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              // Nút điều chỉnh âm thanh ngay dưới thanh player
+              InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: () {
+                  setState(() => _showMovieVolumeBar = !_showMovieVolumeBar);
+                  bumpHideTimers();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  child: Icon(
+                    _movieMuted || _movieVolume <= 0.01
+                        ? Icons.volume_off_rounded
+                        : (_movieVolume < 0.5
+                            ? Icons.volume_down_rounded
+                            : Icons.volume_up_rounded),
+                    color: _movieMuted || _movieVolume <= 0.01
+                        ? Colors.redAccent
+                        : (_showMovieVolumeBar ? Colors.amber : Colors.white),
+                    size: 20,
+                  ),
+                ),
+              ),
+              // Nút phóng lớn / thu nhỏ màn hình ngay dưới thanh player
+              InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: () => _toggleFullscreen(isLandscape),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                  child: Icon(
+                    isLandscape
+                        ? Icons.fullscreen_exit_rounded
+                        : Icons.fullscreen_rounded,
+                    color: Colors.white,
+                    size: 21,
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
       ),

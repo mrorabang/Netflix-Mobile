@@ -288,16 +288,46 @@ String buildWatchPartyHlsHtml({
           return;
         }
         try {
-          // Giữ <audio> ở trạng thái muted để Chromium vẫn giải mã packet WebRTC
-          // trong khi luồng âm thanh thực đi ra qua AudioContext (Android STREAM_MUSIC chung với phim).
-          fallbackEl.muted = true;
           var srcNode = ctx.createMediaStreamSource(stream);
           var gainNode = ctx.createGain();
           gainNode.gain.value = voiceVolume;
           srcNode.connect(gainNode);
           gainNode.connect(ctx.destination);
-          remoteVoiceNodes[targetId] = { src: srcNode, gain: gainNode };
-          voiceLog('routed remote voice to STREAM_MUSIC AudioContext peer=' + targetId);
+          remoteVoiceNodes[targetId] = { src: srcNode, gain: gainNode, el: fallbackEl };
+
+          // Chỉ mute thẻ <audio> khi AudioContext đã thực sự 'running'.
+          // Nếu Android WebView đang suspend AudioContext (chưa có gesture trong WebView),
+          // giữ <audio> phát tiếng để TUYỆT ĐỐI không bị câm tiếng remote peer!
+          var syncOutput = function() {
+            var isRunning = playbackAudioCtx && playbackAudioCtx.state === 'running';
+            if (isRunning) {
+              fallbackEl.muted = true;
+            } else {
+              fallbackEl.muted = voiceVolume <= 0.001;
+              fallbackEl.volume = voiceVolume;
+            }
+          };
+          syncOutput();
+          if (ctx.state !== 'running') {
+            ctx.resume().then(syncOutput).catch(syncOutput);
+          }
+          if (!ctx._wpStateBound) {
+            ctx._wpStateBound = true;
+            ctx.addEventListener('statechange', function() {
+              var running = playbackAudioCtx && playbackAudioCtx.state === 'running';
+              Object.keys(remoteVoiceNodes).forEach(function(pid) {
+                var n = remoteVoiceNodes[pid];
+                if (!n || !n.el) return;
+                if (running) {
+                  n.el.muted = true;
+                } else {
+                  n.el.muted = voiceVolume <= 0.001;
+                  n.el.volume = voiceVolume;
+                }
+              });
+            });
+          }
+          voiceLog('routed remote voice peer=' + targetId + ' ctxState=' + ctx.state);
         } catch (err) {
           voiceLog('AudioContext voice route fallback peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
           fallbackEl.muted = voiceVolume <= 0.001;
@@ -407,8 +437,83 @@ String buildWatchPartyHlsHtml({
 
       var iceRestartTimers = {};
       var iceRestartInFlight = {};
+      var offerWatchdogTimers = {};
+      var responderWatchdogTimers = {};
+      var offerRetries = {};
       var makingOffer = {};
       var peerQueues = {};
+
+      function clearOfferWatchdog(targetId) {
+        if (offerWatchdogTimers[targetId]) {
+          clearTimeout(offerWatchdogTimers[targetId]);
+          delete offerWatchdogTimers[targetId];
+        }
+        if (responderWatchdogTimers[targetId]) {
+          clearTimeout(responderWatchdogTimers[targetId]);
+          delete responderWatchdogTimers[targetId];
+        }
+      }
+
+      // Đảm bảo luôn có 1 audio transceiver sendrecv (Unified Plan) kể cả khi chưa mở micro (lazy mic),
+      // tránh lỗi kẹt direction = 'recvonly' / 'inactive' khi bấm bật mic sau đó.
+      function ensureSendRecvAudioTransceiver(pc) {
+        var transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
+        var audioTr = null;
+        for (var i = 0; i < transceivers.length; i++) {
+          var t = transceivers[i];
+          if ((t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+              (t.sender && t.sender.track && t.sender.track.kind === 'audio')) {
+            audioTr = t;
+            break;
+          }
+        }
+        var localTrack = (localStream && localStream.getAudioTracks && localStream.getAudioTracks()[0]) || null;
+        if (!audioTr && typeof pc.addTransceiver === 'function') {
+          if (localTrack) {
+            audioTr = pc.addTransceiver(localTrack, { direction: 'sendrecv', streams: [localStream] });
+          } else {
+            audioTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
+          }
+          return Promise.resolve(audioTr);
+        }
+        if (audioTr) {
+          if (audioTr.direction !== 'sendrecv') {
+            try { audioTr.direction = 'sendrecv'; } catch (e) {}
+          }
+          if (localTrack && (!audioTr.sender.track || audioTr.sender.track.id !== localTrack.id)) {
+            return audioTr.sender.replaceTrack(localTrack).then(function() { return audioTr; }, function() { return audioTr; });
+          }
+          return Promise.resolve(audioTr);
+        }
+        if (localTrack) {
+          var senders = pc.getSenders();
+          if (!senders.some(function(s) { return s.track && s.track.id === localTrack.id; })) {
+            pc.addTrack(localTrack, localStream);
+          }
+        }
+        return Promise.resolve(null);
+      }
+
+      function scheduleOfferWatchdog(targetId, pc) {
+        clearOfferWatchdog(targetId);
+        offerWatchdogTimers[targetId] = setTimeout(function() {
+          delete offerWatchdogTimers[targetId];
+          if (peers[targetId] !== pc) return;
+          var stuck = pc.signalingState === 'have-local-offer' || pc.iceConnectionState === 'new';
+          if (!stuck) return;
+          var retries = offerRetries[targetId] || 0;
+          if (retries >= 3) {
+            voiceLog('handshake watchdog exhausted retries peer=' + targetId);
+            return;
+          }
+          offerRetries[targetId] = retries + 1;
+          voiceLog('handshake stuck peer=' + targetId + ' (sig=' + pc.signalingState + ', ice=' + pc.iceConnectionState + ') retry #' + (retries + 1));
+          window.wpVoice.disconnectPeer(targetId);
+          if (roomPeerIds.indexOf(targetId) !== -1) {
+            createOfferFor(targetId);
+          }
+        }, 7000);
+      }
 
       function voiceLog(msg) {
         post('voice_log', { message: msg });
@@ -435,7 +540,9 @@ String buildWatchPartyHlsHtml({
           }
           makingOffer[targetId] = true;
           voiceLog('ICE restart offer -> ' + targetId + ' (ice=' + pc.iceConnectionState + ', conn=' + pc.connectionState + ')');
-          return pc.createOffer({ iceRestart: true, offerToReceiveAudio: true }).then(function(offer) {
+          return ensureSendRecvAudioTransceiver(pc).then(function() {
+            return pc.createOffer({ iceRestart: true, offerToReceiveAudio: true });
+          }).then(function(offer) {
             return pc.setLocalDescription(offer).then(function() {
               post('voice_signal', {
                 targetUserId: targetId,
@@ -451,8 +558,9 @@ String buildWatchPartyHlsHtml({
         });
       }
 
-      // Đảm bảo thẻ <audio> remote không bị Android WebView tự pause khi video buffer
+      // Đảm bảo thẻ <audio> remote & playbackAudioCtx không bị Android WebView tự pause/suspend
       setInterval(function() {
+        ensurePlaybackAudioCtx();
         Object.keys(remoteAudios).forEach(function(pid) {
           var el = remoteAudios[pid];
           if (el && el.srcObject && el.paused) {
@@ -466,7 +574,13 @@ String buildWatchPartyHlsHtml({
         voiceLog('create RTCPeerConnection peer=' + targetId + ' iceServers=' + (RTC_CFG.iceServers ? RTC_CFG.iceServers.length : 0));
         var pc = new RTCPeerConnection(RTC_CFG);
         if (localStream) {
-          localStream.getTracks().forEach(function(t) { pc.addTrack(t, localStream); });
+          localStream.getAudioTracks().forEach(function(t) {
+            if (typeof pc.addTransceiver === 'function') {
+              pc.addTransceiver(t, { direction: 'sendrecv', streams: [localStream] });
+            } else {
+              pc.addTrack(t, localStream);
+            }
+          });
         }
         pc.onicecandidate = function(ev) {
           if (ev.candidate) {
@@ -496,23 +610,43 @@ String buildWatchPartyHlsHtml({
         pc.oniceconnectionstatechange = function() {
           voiceLog('iceState peer=' + targetId + ' -> ' + pc.iceConnectionState);
           if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+            clearOfferWatchdog(targetId);
+            delete offerRetries[targetId];
             if (iceRestartTimers[targetId]) {
               clearTimeout(iceRestartTimers[targetId]);
               delete iceRestartTimers[targetId];
             }
             iceRestartInFlight[targetId] = false;
+            ensurePlaybackAudioCtx();
             var el = remoteAudios[targetId];
             if (el && el.paused) el.play().catch(function() {});
-          } else if (pc.iceConnectionState === 'disconnected') {
-            if (!iceRestartTimers[targetId]) {
-              var delay = myUserId < targetId ? 2500 : 5500;
-              iceRestartTimers[targetId] = setTimeout(function() {
-                delete iceRestartTimers[targetId];
-                if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
-                  triggerIceRestart(targetId, pc, myUserId >= targetId);
-                }
-              }, delay);
+          } else if (pc.iceConnectionState === 'checking') {
+            if (iceRestartTimers[targetId]) {
+              clearTimeout(iceRestartTimers[targetId]);
+              delete iceRestartTimers[targetId];
             }
+            iceRestartTimers[targetId] = setTimeout(function() {
+              delete iceRestartTimers[targetId];
+              if (peers[targetId] === pc &&
+                  (pc.iceConnectionState === 'checking' ||
+                   pc.iceConnectionState === 'disconnected' ||
+                   pc.iceConnectionState === 'failed')) {
+                triggerIceRestart(targetId, pc, true);
+              }
+            }, 12000);
+          } else if (pc.iceConnectionState === 'disconnected') {
+            if (iceRestartTimers[targetId]) {
+              clearTimeout(iceRestartTimers[targetId]);
+              delete iceRestartTimers[targetId];
+            }
+            var delay = myUserId < targetId ? 2500 : 5500;
+            iceRestartTimers[targetId] = setTimeout(function() {
+              delete iceRestartTimers[targetId];
+              if (peers[targetId] === pc &&
+                  (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+                triggerIceRestart(targetId, pc, myUserId >= targetId);
+              }
+            }, delay);
           } else if (pc.iceConnectionState === 'failed') {
             triggerIceRestart(targetId, pc, myUserId >= targetId);
           }
@@ -543,13 +677,16 @@ String buildWatchPartyHlsHtml({
             return;
           }
           makingOffer[targetId] = true;
-          voiceLog('createOffer -> ' + targetId + ' senders=' + pc.getSenders().length);
-          return pc.createOffer({ offerToReceiveAudio: true }).then(function(offer) {
+          voiceLog('createOffer (sendrecv) -> ' + targetId + ' senders=' + pc.getSenders().length);
+          return ensureSendRecvAudioTransceiver(pc).then(function() {
+            return pc.createOffer({ offerToReceiveAudio: true });
+          }).then(function(offer) {
             return pc.setLocalDescription(offer).then(function() {
               post('voice_signal', {
                 targetUserId: targetId,
                 signal: { type: 'offer', sdp: pc.localDescription }
               });
+              scheduleOfferWatchdog(targetId, pc);
             });
           }).catch(function(err) {
             voiceLog('createOffer error peer=' + targetId + ' err=' + (err && err.message ? err.message : err));
@@ -573,6 +710,7 @@ String buildWatchPartyHlsHtml({
         },
         setMuted: function(muted) {
           voiceMuted = !!muted;
+          ensurePlaybackAudioCtx();
           Object.keys(remoteAudios).forEach(function(pid) {
             try { remoteAudios[pid].play().catch(function() {}); } catch (e) {}
           });
@@ -589,22 +727,31 @@ String buildWatchPartyHlsHtml({
               });
               allTargets.forEach(function(pid) {
                 if (!pid || pid === myUserId) return;
-                var pc = getOrCreatePeer(pid);
-                var senders = pc.getSenders();
-                var addedTrack = false;
-                stream.getAudioTracks().forEach(function(track) {
-                  var reusable = senders.find(function(s) { return s.track === null || (s.track && s.track.kind === 'audio'); });
-                  if (reusable) {
-                    reusable.replaceTrack(track).catch(function() {});
-                  } else {
-                    pc.addTrack(track, stream);
-                    addedTrack = true;
-                  }
+                enqueuePeerOp(pid, function() {
+                  var pc = getOrCreatePeer(pid);
+                  return ensureSendRecvAudioTransceiver(pc).then(function(tr) {
+                    var needsRenegotiate = !tr ||
+                      (tr.currentDirection !== 'sendrecv' && tr.currentDirection !== 'sendonly') ||
+                      pc.connectionState !== 'connected';
+                    if (needsRenegotiate && pc.signalingState === 'stable') {
+                      makingOffer[pid] = true;
+                      voiceLog('setMuted renegotiate OFFER -> ' + pid + ' dir=' + (tr ? tr.currentDirection : 'none') + ' conn=' + pc.connectionState);
+                      return pc.createOffer({ offerToReceiveAudio: true }).then(function(offer) {
+                        return pc.setLocalDescription(offer).then(function() {
+                          post('voice_signal', {
+                            targetUserId: pid,
+                            signal: { type: 'offer', sdp: pc.localDescription }
+                          });
+                          scheduleOfferWatchdog(pid, pc);
+                        });
+                      }).catch(function(err) {
+                        voiceLog('setMuted offer error peer=' + pid + ' err=' + (err && err.message ? err.message : err));
+                      }).then(function() {
+                        makingOffer[pid] = false;
+                      });
+                    }
+                  });
                 });
-                // Chỉ renegotiate khi vừa gắn track mới hoặc peer chưa connected (tránh giật tiếng mỗi lần bật/tắt mic)
-                if ((addedTrack || pc.connectionState !== 'connected') && pc.signalingState === 'stable') {
-                  createOfferFor(pid);
-                }
               });
             });
           } else {
@@ -640,11 +787,12 @@ String buildWatchPartyHlsHtml({
           var v = Math.max(0, Math.min(1, Number(vol)));
           if (!isFinite(v)) return;
           voiceVolume = v;
+          var ctxRunning = !!(playbackAudioCtx && playbackAudioCtx.state === 'running');
           Object.keys(remoteVoiceNodes).forEach(function(pid) {
             try { remoteVoiceNodes[pid].gain.gain.value = v; } catch (e) {}
           });
           Object.keys(remoteAudios).forEach(function(pid) {
-            if (remoteVoiceNodes[pid]) return;
+            if (ctxRunning && remoteVoiceNodes[pid]) return;
             var el = remoteAudios[pid];
             if (!el) return;
             try {
@@ -662,6 +810,27 @@ String buildWatchPartyHlsHtml({
           roomPeerIds.forEach(function(pid) {
             if (!peers[pid] && myUserId < pid) {
               createOfferFor(pid);
+            } else if (myUserId > pid && !responderWatchdogTimers[pid]) {
+              var existing = peers[pid];
+              var connected = existing &&
+                (existing.iceConnectionState === 'connected' ||
+                 existing.iceConnectionState === 'completed');
+              if (!connected) {
+                responderWatchdogTimers[pid] = setTimeout(function() {
+                  delete responderWatchdogTimers[pid];
+                  if (roomPeerIds.indexOf(pid) === -1) return;
+                  var cur = peers[pid];
+                  if (cur &&
+                      (cur.iceConnectionState === 'connected' ||
+                       cur.iceConnectionState === 'completed' ||
+                       cur.iceConnectionState === 'checking' ||
+                       cur.signalingState !== 'stable')) {
+                    return;
+                  }
+                  voiceLog('responder fallback: no offer from ' + pid + ' after 6.5s, initiating OFFER');
+                  createOfferFor(pid);
+                }, 6500);
+              }
             }
           });
           Object.keys(peers).forEach(function(pid) {
@@ -700,19 +869,13 @@ String buildWatchPartyHlsHtml({
               return prep.then(function() {
                 return pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
               }).then(function() {
-                if (localStream) {
-                  var senders = pc.getSenders();
-                  localStream.getAudioTracks().forEach(function(track) {
-                    if (!senders.some(function(s) { return s.track && s.track.id === track.id; })) {
-                      pc.addTrack(track, localStream);
-                    }
-                  });
-                }
+                return ensureSendRecvAudioTransceiver(pc);
+              }).then(function() {
                 flushCandidates(fromId, pc);
                 return pc.createAnswer();
               }).then(function(ans) {
                 return pc.setLocalDescription(ans).then(function() {
-                  voiceLog('send ANSWER -> ' + fromId);
+                  voiceLog('send ANSWER (sendrecv) -> ' + fromId);
                   post('voice_signal', {
                     targetUserId: fromId,
                     signal: { type: 'answer', sdp: pc.localDescription }
@@ -726,6 +889,7 @@ String buildWatchPartyHlsHtml({
                 return;
               }
               return pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)).then(function() {
+                clearOfferWatchdog(fromId);
                 flushCandidates(fromId, pc);
               });
             }
@@ -733,6 +897,7 @@ String buildWatchPartyHlsHtml({
         },
         disconnectPeer: function(pid) {
           voiceLog('disconnectPeer peer=' + pid);
+          clearOfferWatchdog(pid);
           if (iceRestartTimers[pid]) {
             clearTimeout(iceRestartTimers[pid]);
             delete iceRestartTimers[pid];
@@ -750,6 +915,22 @@ String buildWatchPartyHlsHtml({
             try { remoteAudios[pid].srcObject = null; remoteAudios[pid].remove(); } catch (e) {}
             delete remoteAudios[pid];
           }
+        },
+        handlePeerDisconnect: function(pid, reason) {
+          window.wpVoice.disconnectPeer(pid);
+          if (reason === 'RECONNECT' && myUserId && myUserId < pid) {
+            setTimeout(function() {
+              if (roomPeerIds.indexOf(pid) === -1) return;
+              createOfferFor(pid);
+            }, 450);
+          }
+        },
+        resetAllPeers: function() {
+          voiceLog('resetAllPeers (self reconnect)');
+          offerRetries = {};
+          Object.keys(peers).forEach(function(pid) {
+            window.wpVoice.disconnectPeer(pid);
+          });
         }
       };
 
