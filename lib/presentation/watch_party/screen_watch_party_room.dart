@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -85,6 +86,10 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
   Timer? _fullscreenUiHideTimer;
   Timer? _portraitUiHideTimer;
   Timer? _chatToastHideTimer;
+  Timer? _hostActionTimer;
+  String? _hostActionText;
+  IconData? _hostActionIcon;
+  bool _hostActionVisible = false;
   int _activeTab = 0; // 0: Chat, 1: Members (in portrait)
   int _lastStateVersion = 0;
   double _lastSyncedSavedTime = 0.0;
@@ -149,6 +154,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
     _fullscreenUiHideTimer?.cancel();
     _portraitUiHideTimer?.cancel();
     _chatToastHideTimer?.cancel();
+    _hostActionTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
@@ -162,6 +168,26 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
       DeviceOrientation.landscapeRight,
     ]);
     super.dispose();
+  }
+
+  void _showHostActionHud(
+    IconData icon,
+    String text, {
+    Duration duration = const Duration(milliseconds: 1700),
+  }) {
+    _hostActionTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _hostActionIcon = icon;
+      _hostActionText = text;
+      _hostActionVisible = true;
+    });
+    _hostActionTimer = Timer(duration, () {
+      if (!mounted) return;
+      setState(() {
+        _hostActionVisible = false;
+      });
+    });
   }
 
   void _syncLocalForceMuteFromRoom() {
@@ -615,6 +641,35 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
 
       if (_webController == null || _useEmbedFallback) return;
 
+      final prevSec = _playerCurrentSec;
+      if (!_isHost) {
+        if (ev.type == 'PAUSE' || !ev.isPlaying) {
+          _showHostActionHud(
+            Icons.pause_rounded,
+            'Host tạm dừng',
+            duration: const Duration(milliseconds: 2200),
+          );
+        } else if (ev.type == 'SEEK') {
+          if (ev.currentTime - prevSec >= 0) {
+            _showHostActionHud(
+              Icons.fast_forward_rounded,
+              'Tua tới ${_formatDuration(ev.currentTime)}',
+            );
+          } else {
+            _showHostActionHud(
+              Icons.fast_rewind_rounded,
+              'Lùi về ${_formatDuration(ev.currentTime)}',
+            );
+          }
+        } else if (ev.type == 'PLAY') {
+          _showHostActionHud(
+            Icons.play_arrow_rounded,
+            'Host phát tiếp',
+            duration: const Duration(milliseconds: 1600),
+          );
+        }
+      }
+
       _isRemoteAction = true;
       _lastHardSeekAt = DateTime.now();
       try {
@@ -635,6 +690,13 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
 
     _subs.add(_service.movieChangedStream.listen((ev) {
       if (!mounted || ev.roomId.toUpperCase() != _room.roomId.toUpperCase()) return;
+      if (!_isHost) {
+        _showHostActionHud(
+          Icons.movie_creation_outlined,
+          'Host đổi phim',
+          duration: const Duration(milliseconds: 2000),
+        );
+      }
       final directUrl = _extractDirectStreamUrl(ev.streamUrl, ev.streamUrl);
       final playableUrl = directUrl.isNotEmpty
           ? directUrl
@@ -1072,6 +1134,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
     bool isAdultSource = false;
     TopxxFilterKind adultFilterKind = TopxxFilterKind.latest;
     String adultFilterCode = '';
+    String activeAdultApiId = TopxxMovieService.activeSource.id;
     List<TopxxTaxonomyItem> adultGenres = const [];
     List<TopxxTaxonomyItem> adultCountries = const [];
     bool isSearching = true;
@@ -1313,6 +1376,37 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
         isLoadingMore = false;
         searchError = null;
       });
+      runSearch('', setModalState);
+    }
+
+    void selectAdultApiSource(
+      String sourceId,
+      void Function(void Function()) setModalState,
+    ) {
+      if (sourceId == activeAdultApiId) return;
+      final next = TopxxMovieService.setActiveSource(sourceId);
+      debounce?.cancel();
+      searchSeq++;
+      searchCtrl.clear();
+      setModalState(() {
+        activeAdultApiId = next.id;
+        adultFilterKind = TopxxFilterKind.latest;
+        adultFilterCode = '';
+        adultGenres = const [];
+        adultCountries = const [];
+        results = [];
+        currentPage = 1;
+        hasMore = false;
+        isLoadingMore = false;
+        searchError = null;
+      });
+      topxxService.fetchTaxonomies().then((tax) {
+        if (!modalOpen) return;
+        setModalState(() {
+          adultGenres = tax.genres.take(14).toList();
+          adultCountries = tax.countries.take(10).toList();
+        });
+      }).catchError((_) {});
       runSearch('', setModalState);
     }
 
@@ -1625,6 +1719,63 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                         ),
                       ),
                       if (activeAdult) ...[
+                        if (TopxxMovieService.availableSources.length > 1) ...[
+                          const SizedBox(height: 8),
+                          SizedBox(
+                            height: 30,
+                            child: ListView(
+                              scrollDirection: Axis.horizontal,
+                              children: [
+                                const Center(
+                                  child: Padding(
+                                    padding: EdgeInsets.only(right: 6),
+                                    child: Text(
+                                      'Nguồn:',
+                                      style: TextStyle(
+                                        color: Colors.white54,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                for (final src in TopxxMovieService.availableSources) ...[
+                                  GestureDetector(
+                                    onTap: () => selectAdultApiSource(src.id, setModalState),
+                                    child: Container(
+                                      margin: const EdgeInsets.only(right: 6),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: src.id == activeAdultApiId
+                                            ? Colors.amber
+                                            : Colors.white.withValues(alpha: 0.07),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(
+                                          color: src.id == activeAdultApiId
+                                              ? Colors.amberAccent
+                                              : Colors.white12,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        src.name,
+                                        style: TextStyle(
+                                          color: src.id == activeAdultApiId
+                                              ? Colors.black
+                                              : Colors.white70,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 8),
                         SizedBox(
                           height: 32,
@@ -2832,6 +2983,80 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
         if (_playerIsBuffering && _videoError == null && !_useEmbedFallback)
           const Center(
             child: CircularProgressIndicator(color: kNetflixRed),
+          ),
+
+        if (_hostActionText != null &&
+            _videoError == null &&
+            !_needsUserTap &&
+            !_useEmbedFallback)
+          IgnorePointer(
+            child: Center(
+              child: AnimatedOpacity(
+                opacity: _hostActionVisible ? 1.0 : 0.0,
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOut,
+                child: AnimatedScale(
+                  scale: _hostActionVisible ? 1.0 : 0.92,
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOut,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.52),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.18),
+                            width: 1,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.38),
+                              blurRadius: 20,
+                              offset: const Offset(0, 6),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 26,
+                              height: 26,
+                              decoration: BoxDecoration(
+                                color: Colors.amber.withValues(alpha: 0.20),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                _hostActionIcon ?? Icons.sync_rounded,
+                                color: Colors.amberAccent,
+                                size: 16,
+                              ),
+                            ),
+                            const SizedBox(width: 9),
+                            Text(
+                              _hostActionText!,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.2,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
 
         if (_needsUserTap && _videoError == null && !_useEmbedFallback)

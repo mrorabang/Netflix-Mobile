@@ -76,23 +76,113 @@ class TopxxTaxonomies {
   });
 }
 
-/// Client for Private 18+ movie API (defaults to https://topxx.vip/api/v1, dynamically synced via Admin Panel).
+enum AdultApiAdapterType { topxxV1, maccmsVod }
+
+class AdultApiSource {
+  final String id;
+  final String name;
+  final AdultApiAdapterType adapterType;
+  final String baseUrl;
+  final String hostOrigin;
+
+  const AdultApiSource({
+    required this.id,
+    required this.name,
+    required this.adapterType,
+    required this.baseUrl,
+    required this.hostOrigin,
+  });
+}
+
+/// Client for Private 18+ movie APIs (TopXX VIP + MacCMS v10 sources).
 class TopxxMovieService {
-  static String baseUrl = 'https://topxx.vip/api/v1';
-  static String hostOrigin = 'https://topxx.vip';
+  static const List<AdultApiSource> builtinSources = [
+    AdultApiSource(
+      id: 'priv-topxx-default',
+      name: 'TopXX VIP',
+      adapterType: AdultApiAdapterType.topxxV1,
+      baseUrl: 'https://topxx.vip/api/v1',
+      hostOrigin: 'https://topxx.vip',
+    ),
+    AdultApiSource(
+      id: 'priv-155api',
+      name: '155API (JAV)',
+      adapterType: AdultApiAdapterType.maccmsVod,
+      baseUrl: 'https://155api.com/api.php/provide/vod',
+      hostOrigin: 'https://155api.com',
+    ),
+    AdultApiSource(
+      id: 'priv-lbapi9',
+      name: 'LBAPI9 (345K+)',
+      adapterType: AdultApiAdapterType.maccmsVod,
+      baseUrl: 'https://lbapi9.com/api.php/provide/vod',
+      hostOrigin: 'https://lbapi9.com',
+    ),
+    AdultApiSource(
+      id: 'priv-danaizi',
+      name: 'Danaizi (150K+)',
+      adapterType: AdultApiAdapterType.maccmsVod,
+      baseUrl: 'https://apidanaizi.com/api.php/provide/vod',
+      hostOrigin: 'https://apidanaizi.com',
+    ),
+    AdultApiSource(
+      id: 'priv-slapibf',
+      name: 'Slapibf (270K+)',
+      adapterType: AdultApiAdapterType.maccmsVod,
+      baseUrl: 'https://slapibf.com/api.php/provide/vod',
+      hostOrigin: 'https://slapibf.com',
+    ),
+  ];
+
+  static List<AdultApiSource> _availableSources = List<AdultApiSource>.from(builtinSources);
+  static AdultApiSource _activeSource = builtinSources.first;
+  static String baseUrl = builtinSources.first.baseUrl;
+  static String hostOrigin = builtinSources.first.hostOrigin;
+
+  static List<AdultApiSource> get availableSources => List.unmodifiable(_availableSources);
+  static AdultApiSource get activeSource => _activeSource;
+
+  static AdultApiSource setActiveSource(String sourceId) {
+    final idx = _availableSources.indexWhere((s) => s.id == sourceId);
+    if (idx != -1) {
+      _activeSource = _availableSources[idx];
+      baseUrl = _activeSource.baseUrl;
+      hostOrigin = _activeSource.hostOrigin;
+    }
+    return _activeSource;
+  }
 
   static void setDynamicEndpoint({required String baseUrl, String? hostOrigin}) {
     final cleanBase = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
     if (cleanBase.isEmpty) return;
-    TopxxMovieService.baseUrl = cleanBase;
-    final cleanOrigin = (hostOrigin ?? '').trim().replaceAll(RegExp(r'/+$'), '');
-    if (cleanOrigin.isNotEmpty) {
-      TopxxMovieService.hostOrigin = cleanOrigin;
-    } else {
+    final isMacCms = cleanBase.toLowerCase().contains('provide/vod');
+    String cleanOrigin = (hostOrigin ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    if (cleanOrigin.isEmpty) {
       final parsed = Uri.tryParse(cleanBase);
       if (parsed != null && parsed.hasScheme && parsed.host.isNotEmpty) {
-        TopxxMovieService.hostOrigin = parsed.origin;
+        cleanOrigin = parsed.origin;
       }
+    }
+    TopxxMovieService.baseUrl = cleanBase;
+    if (cleanOrigin.isNotEmpty) {
+      TopxxMovieService.hostOrigin = cleanOrigin;
+    }
+    // Keep existing builtin list and update matching entry if present
+    final existingIdx = _availableSources.indexWhere(
+      (s) => s.baseUrl.toLowerCase() == cleanBase.toLowerCase(),
+    );
+    if (existingIdx != -1) {
+      _activeSource = _availableSources[existingIdx];
+    } else {
+      final dynamicSrc = AdultApiSource(
+        id: 'priv-remote-default',
+        name: isMacCms ? 'MacCMS' : 'TopXX VIP',
+        adapterType: isMacCms ? AdultApiAdapterType.maccmsVod : AdultApiAdapterType.topxxV1,
+        baseUrl: cleanBase,
+        hostOrigin: cleanOrigin.isNotEmpty ? cleanOrigin : TopxxMovieService.hostOrigin,
+      );
+      _availableSources = [dynamicSrc, ...builtinSources];
+      _activeSource = dynamicSrc;
     }
   }
 
@@ -135,8 +225,44 @@ class TopxxMovieService {
   ];
 
   Future<TopxxTaxonomies> fetchTaxonomies() async {
-    final cached = _taxonomyCache[baseUrl];
+    final cacheKey = '${_activeSource.id}:$baseUrl';
+    final cached = _taxonomyCache[cacheKey];
     if (cached != null) return cached;
+
+    if (_activeSource.adapterType == AdultApiAdapterType.maccmsVod) {
+      try {
+        final resp = await _dio.get(
+          '$baseUrl?ac=list&pg=1',
+          options: Options(responseType: ResponseType.plain),
+        );
+        final body = _asMap(resp.data);
+        final rows = body?['class'];
+        final genres = <TopxxTaxonomyItem>[];
+        if (rows is List) {
+          for (final r in rows) {
+            final m = _asMap(r);
+            if (m == null) continue;
+            final code = (m['type_id'] ?? '').toString().trim();
+            final name = (m['type_name'] ?? '').toString().trim();
+            if (code.isEmpty || name.isEmpty) continue;
+            genres.add(
+              TopxxTaxonomyItem(
+                code: code,
+                name: name,
+                moviesCount: 1,
+                kind: TopxxFilterKind.genre,
+              ),
+            );
+          }
+        }
+        final finalRes = TopxxTaxonomies(genres: genres, countries: const []);
+        _taxonomyCache[cacheKey] = finalRes;
+        return finalRes;
+      } catch (_) {
+        return const TopxxTaxonomies(genres: [], countries: []);
+      }
+    }
+
     try {
       final results = await Future.wait([
         _dio.get('$baseUrl/genres'),
@@ -181,7 +307,7 @@ class TopxxMovieService {
         genres: genres.isNotEmpty ? genres : _fallbackGenres,
         countries: countries.isNotEmpty ? countries : _fallbackCountries,
       );
-      _taxonomyCache[baseUrl] = finalRes;
+      _taxonomyCache[cacheKey] = finalRes;
       return finalRes;
     } catch (_) {
       return const TopxxTaxonomies(
@@ -189,6 +315,23 @@ class TopxxMovieService {
         countries: _fallbackCountries,
       );
     }
+  }
+
+  static String? _extractMacCmsStreamUrl(String rawPlayUrl) {
+    final text = rawPlayUrl.trim();
+    if (text.isEmpty) return null;
+    final m3u8 = RegExp(r'https?://[^\s#$]+\.m3u8[^\s#$]*', caseSensitive: false)
+        .firstMatch(text);
+    if (m3u8 != null) return m3u8.group(0)?.trim();
+    final mp4 = RegExp(r'https?://[^\s#$]+\.mp4[^\s#$]*', caseSensitive: false)
+        .firstMatch(text);
+    if (mp4 != null) return mp4.group(0)?.trim();
+    final parts = text.split(r'$');
+    final candidate = (parts.length > 1 ? parts[1] : parts[0]).split('#').first.trim();
+    if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+      return candidate;
+    }
+    return null;
   }
 
   Future<TopxxMoviePage> fetchMoviesPage(
@@ -200,6 +343,73 @@ class TopxxMovieService {
   }) async {
     final trimmed = query.trim();
     final safePage = page < 1 ? 1 : page;
+
+    if (_activeSource.adapterType == AdultApiAdapterType.maccmsVod) {
+      final params = <String, String>{
+        'ac': 'detail',
+        'pg': '$safePage',
+      };
+      if (trimmed.isNotEmpty) {
+        params['wd'] = trimmed.length > 100 ? trimmed.substring(0, 100) : trimmed;
+      } else if (filterKind != TopxxFilterKind.latest && filterCode.trim().isNotEmpty) {
+        params['t'] = filterCode.trim();
+      }
+      final uri = Uri.parse(baseUrl).replace(queryParameters: params);
+      final resp = await _dio.getUri(
+        uri,
+        options: Options(responseType: ResponseType.plain),
+      );
+      final body = _asMap(resp.data);
+      final rawItems = body?['list'];
+      if (rawItems is! List) {
+        return TopxxMoviePage(
+          items: const [],
+          currentPage: safePage,
+          lastPage: safePage,
+          hasMore: false,
+        );
+      }
+
+      final items = <TopxxMovieItem>[];
+      for (final raw in rawItems) {
+        if (raw is! Map) continue;
+        final map = Map<String, dynamic>.from(raw);
+        final rawId = (map['vod_id'] ?? map['id'] ?? '').toString().trim();
+        final title = (map['vod_name'] ?? map['name'] ?? '').toString().trim();
+        if (rawId.isEmpty || title.isEmpty) continue;
+        final streamUrl = _extractMacCmsStreamUrl((map['vod_play_url'] ?? '').toString());
+        final posterUrl = _normalizePosterUrl([map['vod_pic'], map['poster_url']]);
+        final typeName = (map['type_name'] ?? '').toString().trim();
+        final quality = (map['vod_remarks'] ?? map['quality'] ?? 'HD').toString().trim();
+        final duration = (map['vod_duration'] ?? map['time'] ?? '').toString().trim();
+        final year = _extractYear(map['vod_time'] ?? map['vod_year']);
+
+        items.add(
+          TopxxMovieItem(
+            code: '${_activeSource.id}:$rawId',
+            title: title,
+            posterUrl: posterUrl,
+            quality: quality.isNotEmpty ? quality : 'HD',
+            duration: duration,
+            year: year,
+            genres: typeName.isNotEmpty ? [typeName] : const [],
+            fallbackStreamUrl: streamUrl,
+          ),
+        );
+      }
+
+      final currentPage = _asInt(body?['page']) ?? safePage;
+      final lastPage = _asInt(body?['pagecount']) ??
+          (items.length >= 20 ? currentPage + 1 : currentPage);
+      final hasMore = items.isNotEmpty && currentPage < lastPage;
+      return TopxxMoviePage(
+        items: items,
+        currentPage: currentPage,
+        lastPage: lastPage,
+        hasMore: hasMore,
+      );
+    }
+
     final String url;
     if (trimmed.isNotEmpty) {
       final safeQuery =
@@ -283,6 +493,33 @@ class TopxxMovieService {
     String code, {
     String? fallbackUrl,
   }) async {
+    final directFallback = fallbackUrl?.trim() ?? '';
+    if (directFallback.isNotEmpty &&
+        RegExp(r'\.(m3u8|mp4)(\?|$|#)', caseSensitive: false).hasMatch(directFallback)) {
+      return directFallback;
+    }
+
+    if (_activeSource.adapterType == AdultApiAdapterType.maccmsVod) {
+      if (directFallback.isNotEmpty) return directFallback;
+      final cleanCode = code.trim();
+      final rawId = cleanCode.contains(':') ? cleanCode.split(':').sublist(1).join(':') : cleanCode;
+      if (rawId.isEmpty) return null;
+      try {
+        final uri = Uri.parse(baseUrl).replace(queryParameters: {'ac': 'detail', 'ids': rawId});
+        final resp = await _dio.getUri(
+          uri,
+          options: Options(responseType: ResponseType.plain),
+        );
+        final body = _asMap(resp.data);
+        final rawItems = body?['list'];
+        if (rawItems is List && rawItems.isNotEmpty && rawItems.first is Map) {
+          final first = Map<String, dynamic>.from(rawItems.first as Map);
+          return _extractMacCmsStreamUrl((first['vod_play_url'] ?? '').toString());
+        }
+      } catch (_) {}
+      return null;
+    }
+
     String? embedUrl;
     final cleanCode = code.trim();
     if (cleanCode.isNotEmpty) {
