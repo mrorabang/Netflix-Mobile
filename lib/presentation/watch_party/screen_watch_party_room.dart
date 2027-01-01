@@ -2249,7 +2249,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) {
           final isPrivate = _room.isPrivate;
-          final currentPin = _service.activeRoomPasscode;
           final media = MediaQuery.of(ctx);
 
           return Padding(
@@ -2274,14 +2273,14 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                   Row(
                     children: [
                       const Icon(Icons.settings_rounded,
-                          color: Colors.amber, size: 22),
+                          color: Colors.amber, size: 20),
                       const SizedBox(width: 8),
                       const Expanded(
                         child: Text(
                           'Cài đặt phòng',
                           style: TextStyle(
                             color: Colors.white,
-                            fontSize: 16,
+                            fontSize: 15.5,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
@@ -2293,7 +2292,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                           color: isPrivate
                               ? const Color(0x33EC4899)
                               : const Color(0x3322C55E),
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(10),
                           border: Border.all(
                             color: isPrivate
                                 ? const Color(0xFFEC4899)
@@ -2301,7 +2300,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                           ),
                         ),
                         child: Text(
-                          isPrivate ? 'Riêng tư • 18+ Mở' : 'Công khai',
+                          isPrivate ? 'Riêng tư' : 'Công khai',
                           style: TextStyle(
                             color: isPrivate
                                 ? const Color(0xFFF472B6)
@@ -2313,17 +2312,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                       ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'CHẾ ĐỘ PHÒNG',
-                    style: TextStyle(
-                      color: kGray,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.8,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 14),
                   if (_isHost) ...[
                     Row(
                       children: [
@@ -2331,10 +2320,18 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                           child: _buildMovieSourceChip(
                             label: 'Công khai',
                             icon: Icons.public_rounded,
-                            selected: !isPrivate,
+                            selected: !isPrivate && !showPinInput,
                             onTap: () async {
-                              if (!isPrivate || isUpdatingVisibility) return;
-                              // Private -> Public: không cần mật khẩu
+                              if (isUpdatingVisibility) return;
+                              if (!isPrivate) {
+                                if (showPinInput) {
+                                  setModalState(() {
+                                    showPinInput = false;
+                                    pinError = null;
+                                  });
+                                }
+                                return;
+                              }
                               setModalState(() {
                                 isUpdatingVisibility = true;
                                 pinError = null;
@@ -2365,8 +2362,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                               });
                               ScaffoldMessenger.of(context).showSnackBar(
                                 const SnackBar(
-                                  content: Text(
-                                      'Đã chuyển phòng sang Công khai.'),
+                                  content: Text('Đã chuyển sang Công khai.'),
                                   backgroundColor: Color(0xFF16A34A),
                                   behavior: SnackBarBehavior.floating,
                                 ),
@@ -2377,12 +2373,12 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                         const SizedBox(width: 10),
                         Expanded(
                           child: _buildMovieSourceChip(
-                            label: 'Riêng tư (18+)',
+                            label: 'Riêng tư',
                             icon: Icons.lock_rounded,
-                            selected: isPrivate,
+                            selected: isPrivate || showPinInput,
                             isAdultAccent: true,
                             onTap: () {
-                              // Public -> Private (hoặc đổi PIN): yêu cầu cài mật khẩu 4 số
+                              if (isUpdatingVisibility) return;
                               setModalState(() {
                                 showPinInput = true;
                                 pinError = null;
@@ -2392,34 +2388,10 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                         ),
                       ],
                     ),
-                    if (isPrivate &&
-                        currentPin != null &&
-                        currentPin.isNotEmpty &&
-                        !showPinInput) ...[
+                    if (showPinInput) ...[
                       const SizedBox(height: 10),
                       Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: const Color(0x1FF59E0B),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: const Color(0x55F59E0B)),
-                        ),
-                        child: Text(
-                          'Mã PIN hiện tại: $currentPin (bấm "Riêng tư" để đổi mật khẩu)',
-                          style: const TextStyle(
-                            color: Colors.amber,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (showPinInput) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(12),
+                        padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
                           color: kCardColor,
                           borderRadius: BorderRadius.circular(12),
@@ -2429,10 +2401,10 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             const Text(
-                              'Cài mật khẩu 4 chữ số (mở đồng bộ kho phim 18+):',
+                              'Cài mật khẩu 4 chữ số',
                               style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 12.5,
+                                color: Colors.white70,
+                                fontSize: 12,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
@@ -2456,10 +2428,10 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                                     ),
                                     decoration: InputDecoration(
                                       counterText: '',
-                                      hintText: 'VD: 1234',
+                                      hintText: '••••',
                                       hintStyle: const TextStyle(
                                         color: kGray,
-                                        letterSpacing: 1,
+                                        letterSpacing: 3,
                                       ),
                                       filled: true,
                                       fillColor: Colors.black38,
@@ -2475,7 +2447,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 10),
+                                const SizedBox(width: 8),
                                 ElevatedButton(
                                   style: ElevatedButton.styleFrom(
                                     backgroundColor: const Color(0xFFDB2777),
@@ -2492,8 +2464,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                                           if (!RegExp(r'^\d{4}$')
                                               .hasMatch(pin)) {
                                             setModalState(() {
-                                              pinError =
-                                                  'Mật khẩu phải gồm đúng 4 chữ số.';
+                                              pinError = 'Nhập đúng 4 chữ số.';
                                             });
                                             return;
                                           }
@@ -2521,7 +2492,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                                               requiresPasscode: true,
                                             );
                                           });
-                                          // Đồng bộ kho phim 18+ SAU KHI server đã xác nhận PRIVATE
                                           await RemoteConfigService
                                               .syncPrivateAdultApiForRoom(
                                                   _room.roomId);
@@ -2534,20 +2504,18 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                                           pinController.clear();
                                           ScaffoldMessenger.of(context)
                                               .showSnackBar(
-                                            SnackBar(
+                                            const SnackBar(
                                               content: Text(
-                                                  'Đã chuyển sang phòng Riêng tư (PIN: $pin) & bật kho phim 18+.'),
+                                                  'Đã chuyển sang Riêng tư.'),
                                               backgroundColor:
-                                                  const Color(0xFFDB2777),
+                                                  Color(0xFFDB2777),
                                               behavior:
                                                   SnackBarBehavior.floating,
                                             ),
                                           );
                                         },
                                   child: Text(
-                                    isUpdatingVisibility
-                                        ? 'Đang lưu...'
-                                        : 'Xác nhận',
+                                    isUpdatingVisibility ? '...' : 'Lưu',
                                     style: const TextStyle(
                                       color: Colors.white,
                                       fontWeight: FontWeight.w700,
@@ -2561,7 +2529,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                       ),
                     ],
                     if (pinError != null) ...[
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 6),
                       Text(
                         pinError!,
                         style: const TextStyle(
@@ -2573,17 +2541,17 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                     ],
                   ] else
                     const Text(
-                      'Chỉ Chủ phòng mới có thể chuyển đổi chế độ Công khai / Riêng tư.',
-                      style: TextStyle(color: kGray, fontSize: 12.5),
+                      'Chỉ Chủ phòng mới đổi được chế độ phòng.',
+                      style: TextStyle(color: kGray, fontSize: 12),
                     ),
                   if (_isHost) ...[
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
                     SizedBox(
                       width: double.infinity,
                       child: ElevatedButton.icon(
                         style: ElevatedButton.styleFrom(
                           backgroundColor: kNetflixRed,
-                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          padding: const EdgeInsets.symmetric(vertical: 11),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
@@ -2594,11 +2562,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom>
                         },
                         icon: const Icon(Icons.movie_filter_rounded,
                             color: Colors.white, size: 18),
-                        label: Text(
-                          isPrivate
-                              ? 'Đổi phim / Đổi tập (có Phim 18+)'
-                              : 'Đổi phim / Đổi tập',
-                          style: const TextStyle(
+                        label: const Text(
+                          'Đổi phim / Đổi tập',
+                          style: TextStyle(
                             color: Colors.white,
                             fontWeight: FontWeight.w700,
                           ),
