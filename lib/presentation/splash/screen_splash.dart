@@ -18,7 +18,7 @@ class ScreenSplash extends StatefulWidget {
 class _ScreenSplashState extends State<ScreenSplash>
     with SingleTickerProviderStateMixin {
   static const _platformChannel = MethodChannel('com.example.netflix_clone/cast');
-  String _appVersion = '1.1.5';
+  String _appVersion = '1.1.6';
   late final AnimationController _controller;
   late final Animation<double> _glowOpacity;
   late final Animation<double> _titleOpacity;

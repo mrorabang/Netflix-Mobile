@@ -76,11 +76,9 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   double _movieVolume = 1.0;
   bool _movieMuted = false;
   bool _showMovieVolumeBar = false;
-  bool _showOverlayChat = true;
-  bool _chatOverlayMuted = false;
+  bool _showOverlayChat = false;
   bool _showFullscreenUi = true;
   bool _showPortraitUi = true;
-  bool _showLandscapeEmojiBar = false;
   bool _isLeavingConfirmed = false;
   bool _isConfirmDialogOpen = false;
   Timer? _fullscreenUiHideTimer;
@@ -816,18 +814,14 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       }
       setState(() {
         _messages.add(msg);
-        if (!_chatOverlayMuted) {
-          _showOverlayChat = true;
+        _showOverlayChat = true;
+      });
+      _chatToastHideTimer?.cancel();
+      _chatToastHideTimer = Timer(const Duration(seconds: 4), () {
+        if (mounted) {
+          setState(() => _showOverlayChat = false);
         }
       });
-      if (!_chatOverlayMuted) {
-        _chatToastHideTimer?.cancel();
-        _chatToastHideTimer = Timer(const Duration(seconds: 6), () {
-          if (mounted && !_showFullscreenUi) {
-            setState(() => _showOverlayChat = false);
-          }
-        });
-      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_chatScrollController.hasClients) {
           _chatScrollController.animateTo(
@@ -2768,7 +2762,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       if (mounted && _showFullscreenUi) {
         setState(() {
           _showFullscreenUi = false;
-          _showLandscapeEmojiBar = false;
         });
       }
     });
@@ -2778,7 +2771,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _fullscreenUiHideTimer?.cancel();
     setState(() {
       _showFullscreenUi = visible;
-      if (!visible) _showLandscapeEmojiBar = false;
     });
     if (visible) {
       _scheduleFullscreenUiHide();
@@ -2929,6 +2921,34 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                     children: [
                       Row(
                         children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: _room.isPrivate
+                                  ? const Color(0x55EC4899)
+                                  : const Color(0x4422C55E),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: _room.isPrivate
+                                    ? const Color(0x88F472B6)
+                                    : const Color(0x774ADE80),
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Text(
+                              _room.isPrivate ? 'Private' : 'Public',
+                              style: TextStyle(
+                                color: _room.isPrivate
+                                    ? const Color(0xFFFBCFE8)
+                                    : const Color(0xFFBBF7D0),
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.2,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
                           Flexible(
                             child: Text(
                               _room.roomName,
@@ -2941,33 +2961,22 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 5, vertical: 1.5),
-                            decoration: BoxDecoration(
-                              color: _room.isPrivate
-                                  ? const Color(0x55EC4899)
-                                  : const Color(0x4422C55E),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Icon(
-                              _room.isPrivate
-                                  ? Icons.lock_rounded
-                                  : Icons.public_rounded,
-                              size: 10,
-                              color: _room.isPrivate
-                                  ? const Color(0xFFF9A8D4)
-                                  : const Color(0xFF86EFAC),
-                            ),
-                          ),
                         ],
                       ),
-                      Text(
-                        '${_room.movieTitle} • #${_room.roomId}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white70, fontSize: 11),
+                      const SizedBox(height: 1),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: isLandscape ? 260 : 195,
+                        ),
+                        child: Text(
+                          _room.movieTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11,
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -2999,10 +3008,10 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
             ),
           ),
 
-        // Thanh chỉnh âm lượng phim bật lên ngay trên thanh player dưới đáy (tránh đè Floating Pill khi ngang)
+        // Thanh chỉnh âm lượng phim bật lên ngay trên thanh player dưới đáy
         if (!_useEmbedFallback && showChrome && _showMovieVolumeBar)
           Positioned(
-            bottom: isLandscape ? 124 : 62,
+            bottom: 62,
             right: 12,
             child: Container(
               width: 210,
@@ -3195,10 +3204,6 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                   ),
                 ),
                 const SizedBox(width: 4),
-              ] else ...[
-                const Icon(Icons.lock_clock_rounded,
-                    size: 13, color: Colors.white60),
-                const SizedBox(width: 5),
               ],
               // Hiển thị phút coi trên player
               Expanded(
@@ -3214,6 +3219,26 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
                   ),
                 ),
               ),
+              if (isLandscape)
+                InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () {
+                    bumpHideTimers();
+                    _toggleMic();
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    child: Icon(
+                      _isForceMuted
+                          ? Icons.mic_off_rounded
+                          : (_isMuted ? Icons.mic_off_rounded : Icons.mic_rounded),
+                      color: _isForceMuted
+                          ? Colors.redAccent
+                          : (_isMuted ? Colors.white60 : const Color(0xFF4ADE80)),
+                      size: 19,
+                    ),
+                  ),
+                ),
               // Nút điều chỉnh âm thanh ngay dưới thanh player
               InkWell(
                 borderRadius: BorderRadius.circular(16),
@@ -3359,221 +3384,51 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
   }
 
   Widget _buildLandscapeView() {
+    final recentMessages = _messages.length > 4
+        ? _messages.sublist(_messages.length - 4)
+        : _messages;
+
     return Stack(
       fit: StackFit.expand,
       children: [
         _buildVideoStage(isLandscape: true),
 
-        // Khung chat nổi khi có người nhắn (có nút X để ẩn ngay)
-        if (_showOverlayChat && _messages.isNotEmpty)
+        // Chat mới tự hiện mờ ở bên phải màn hình, tối đa 4 dòng, 4s không có tin mới tự ẩn
+        if (_showOverlayChat && recentMessages.isNotEmpty)
           Positioned(
-            left: 14,
-            bottom: _showFullscreenUi ? 72 : 16,
-            width: 260,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: GestureDetector(
-                    onTap: () {
-                      _chatToastHideTimer?.cancel();
-                      setState(() {
-                        _showOverlayChat = false;
-                        _chatOverlayMuted = true;
-                      });
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 3),
-                      margin: const EdgeInsets.only(bottom: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.black54,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white24),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.close_rounded,
-                              color: Colors.white70, size: 13),
-                          SizedBox(width: 3),
-                          Text(
-                            'Ẩn chat',
-                            style: TextStyle(
-                              color: Colors.white70,
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 130),
-                  child: IgnorePointer(
-                    child: ListView.builder(
-                      shrinkWrap: true,
-                      reverse: true,
-                      itemCount: _messages.length.clamp(0, 5),
-                      itemBuilder: (_, idx) {
-                        final msg = _messages[_messages.length - 1 - idx];
-                        return Container(
-                          margin: const EdgeInsets.only(bottom: 4),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 5),
-                          decoration: BoxDecoration(
-                            color: Colors.black54,
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            msg.type == 'SYSTEM'
-                                ? msg.content
-                                : '${msg.username}: ${msg.content}',
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 12),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-        // Thanh Floating Pill (Mic, Emoji, Chat, Ẩn UI) — chỉ hiện khi _showFullscreenUi = true
-        if (_showFullscreenUi)
-          Positioned(
-            right: 16,
-            bottom: 64,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_showLandscapeEmojiBar)
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 8),
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xDD16161D),
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(color: Colors.white12),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: ['❤️', '😂', '😮', '🔥', '👏']
-                          .map(
-                            (e) => GestureDetector(
-                              onTap: () {
-                                _sendReaction(e);
-                                _scheduleFullscreenUiHide();
-                              },
-                              child: Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 6),
-                                child: Text(e,
-                                    style: const TextStyle(fontSize: 20)),
-                              ),
-                            ),
-                          )
-                          .toList(),
-                    ),
-                  ),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: const Color(0xCC16161D),
-                    borderRadius: BorderRadius.circular(28),
-                    border: Border.all(color: Colors.white12),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildMicButton(),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        tooltip: 'Thả cảm xúc',
-                        icon: Icon(
-                          Icons.emoji_emotions_outlined,
-                          color: _showLandscapeEmojiBar
-                              ? Colors.amber
-                              : Colors.white,
-                          size: 20,
-                        ),
-                        onPressed: () {
-                          setState(() =>
-                              _showLandscapeEmojiBar = !_showLandscapeEmojiBar);
-                          _scheduleFullscreenUiHide();
-                        },
-                      ),
-                      IconButton(
-                        tooltip: _showOverlayChat ? 'Ẩn chat' : 'Hiện chat',
-                        icon: Icon(
-                          _showOverlayChat
-                              ? Icons.chat_bubble_rounded
-                              : Icons.chat_bubble_outline_rounded,
-                          color:
-                              _showOverlayChat ? Colors.amber : Colors.white70,
-                          size: 20,
-                        ),
-                        onPressed: () {
-                          setState(() {
-                            _showOverlayChat = !_showOverlayChat;
-                            _chatOverlayMuted = !_showOverlayChat;
-                          });
-                          _scheduleFullscreenUiHide();
-                        },
-                      ),
-                      IconButton(
-                        tooltip: 'Ẩn thanh nút',
-                        icon: const Icon(Icons.visibility_off_rounded,
-                            color: Colors.white70, size: 19),
-                        onPressed: () => _setFullscreenUiVisible(false),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          )
-        else
-          // Nút nhỏ mờ ở góc phải trên để mở lại toàn bộ nút điều khiển khi cần
-          Positioned(
-            top: 12,
             right: 14,
-            child: Opacity(
-              opacity: 0.55,
-              child: GestureDetector(
-                onTap: () => _setFullscreenUiVisible(true),
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: Colors.black54,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.tune_rounded, color: Colors.white, size: 16),
-                      SizedBox(width: 4),
-                      Text(
-                        'Hiện nút',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
+            bottom: _showFullscreenUi ? 74 : 18,
+            width: 240,
+            child: IgnorePointer(
+              child: AnimatedOpacity(
+                opacity: _showOverlayChat ? 0.78 : 0.0,
+                duration: const Duration(milliseconds: 220),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    for (final msg in recentMessages)
+                      Container(
+                        margin: const EdgeInsets.only(top: 4),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.42),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          msg.type == 'SYSTEM'
+                              ? msg.content
+                              : '${msg.username}: ${msg.content}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11.5,
+                          ),
                         ),
                       ),
-                    ],
-                  ),
+                  ],
                 ),
               ),
             ),
