@@ -2771,6 +2771,7 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
     _fullscreenUiHideTimer?.cancel();
     setState(() {
       _showFullscreenUi = visible;
+      if (!visible) _showMovieVolumeBar = false;
     });
     if (visible) {
       _scheduleFullscreenUiHide();
@@ -2784,14 +2785,23 @@ class _ScreenWatchPartyRoomState extends State<ScreenWatchPartyRoom> {
       children: [
         Container(color: Colors.black),
         if (_webController != null)
-          WebViewWidget(controller: _webController!),
+          IgnorePointer(
+            ignoring: !_useEmbedFallback,
+            child: WebViewWidget(controller: _webController!),
+          ),
 
-        // Bắt chạm trên vùng video ở chế độ chưa mở toàn màn hình để hiện/ẩn thanh player
-        if (!isLandscape && !_useEmbedFallback)
+        // Bắt chạm toàn vùng video (cả dọc lẫn full màn hình ngang) để bật/tắt thanh player tối giản
+        if (!_useEmbedFallback)
           Positioned.fill(
             child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: () => _setPortraitUiVisible(!_showPortraitUi),
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (isLandscape) {
+                  _setFullscreenUiVisible(!_showFullscreenUi);
+                } else {
+                  _setPortraitUiVisible(!_showPortraitUi);
+                }
+              },
             ),
           ),
 
